@@ -778,6 +778,43 @@
   var literatureSourceCache = null;
   var literatureSourceLoading = false;
   var literatureSourceError = '';
+  // 【运行模式 · 2026-11-29】'local'（本机自用，可以跑浏览器检索）或
+  // 'server'（服务器部署：headless、够不着 Google Scholar、看不到验证码）。
+  // 服务器模式下不提供"点检索就跑"，只给"回本机跑"的出路——这是主人
+  // 2026-11-29 的要求：要检索就在本机，像之前那样顺利。
+  var runtimeMode = '';
+  var runtimeModeRequested = false;
+  var runtimeModeWaiters = [];
+  /**
+   * 取运行模式。优先用"来源清单接口顺带带回的值"（loadLiteratureSources 会写入
+   * runtimeMode），只有那条路没给（老版本服务端）才单独请求 /api/runtime。
+   * 回调一律异步：同步回调会让 render → buildResearchPanel → 回调 → render 递归。
+   */
+  function loadRuntimeMode(done) {
+    var deliver = function (mode) {
+      if (!done) return;
+      setTimeout(function () { try { done(mode); } catch (e) { /* 忽略 */ } }, 0);
+    };
+    if (runtimeMode) { deliver(runtimeMode); return; }
+    if (done) runtimeModeWaiters.push(done);
+    if (runtimeModeRequested) return;
+    runtimeModeRequested = true;
+    var finish = function (mode) {
+      runtimeMode = mode;
+      var waiters = runtimeModeWaiters.slice();
+      runtimeModeWaiters.length = 0;
+      for (var i = 0; i < waiters.length; i++) {
+        try { waiters[i](mode); } catch (e) { /* 单个回调失败不影响其他 */ }
+      }
+    };
+    fetch('/api/runtime', { headers: { 'X-Workbench': '1' } })
+      .then(function (response) { return response.ok ? response.json() : {}; })
+      .then(function (data) { if (!runtimeMode) finish(data && data.mode === 'server' ? 'server' : 'local'); })
+      .catch(function () {
+        // 拿不到就按本机处理：宁可让本机用户正常检索，也不要把人锁死。
+        if (!runtimeMode) finish('local');
+      });
+  }
   // 是否已经为"当前这次尝试"发过请求。防止 render 分支与同步回调互相触发形成递归。
   var literatureSourceRequested = false;
   // 加载中排队的回调：请求结束后统一回放，保证每个调用方都能收到结果
@@ -818,6 +855,12 @@
     researchGet('/api/literature/sources').then(function (data) {
       var list = (data && Array.isArray(data.sources)) ? data.sources : [];
       if (!list.length) throw new Error('服务端没有返回可用的检索来源');
+      // 【运行模式 · 2026-11-29】和来源清单一起回来，面板一次就能画对。
+      // 单独开接口等异步回包会让按钮状态"时灵时不灵"（实测三次里一次失效）。
+      if (data && (data.runtimeMode === 'server' || data.runtimeMode === 'local')) {
+        runtimeMode = data.runtimeMode;
+        runtimeModeRequested = true;
+      }
       literatureSourceCache = list;
       literatureSourceError = '';
       literatureSourceLoading = false;
@@ -1149,6 +1192,14 @@
     if (!literatureSourceCache) {
       loadLiteratureSources(function (list) { if (list && list.length) render(); });
     }
+    // 只发起探测。渲染末尾会按 runtimeMode 决定是否禁用检索，所以探测完成后
+    // 再触发一次重绘，把"首次渲染时还没拿到模式"的情况更正过来。
+    // 只在"刚拿到模式"的那一次重绘，用闩防止 render → panel → probe → render 递归。
+    loadRuntimeMode(function (mode) {
+      if (mode !== 'server' || state.__runtimePainted) return;
+      state.__runtimePainted = true;
+      try { render(); } catch (e) { /* 忽略 */ }
+    });
     // 【知识库登录 · 2026-11-26】进面板时试着探测一次真实登录状态。
     // 成功 → 按服务器核验；失败（服务器无桌面）→ 自动退回本地标记，界面会写明。
     // 只探一次：accessProbe 里记着状态，不会每帧重打接口。
@@ -1487,15 +1538,30 @@
     runBtn.type = 'button';
     // 【修复 · 2026-11-26】来源清单没拿到时禁用检索：否则点了只会拿默认的
     // Google Scholar 去查，用户以为平台不支持其他库（实测的误解就是这样来的）。
-    runBtn.disabled = state.busy === true || pendingNote;
+    runBtn.disabled = state.busy === true || pendingNote || runtimeMode === 'server';
     if (pendingNote) runBtn.title = '来源清单还没读取到，暂时不能检索';
+    // 【运行模式 · 2026-11-29】服务器部署时不在那边跑浏览器检索：那台机器是 headless、
+    // 看不到验证码，Google Scholar 也够不着（境内不可达）。主人明确要求"要检索就在
+    // 本地跑"，所以这里只给出口，不假装能跑。
+    if (runtimeMode === 'server') runBtn.title = '浏览器检索需要在你自己的电脑上运行（服务器上无法过验证码）';
     runBtn.addEventListener('click', function () {
+      if (runtimeMode === 'server') {
+        state.message = '浏览器检索请在你自己的电脑上运行：把本页在 http://localhost:8123/ 打开，或使用导出的检索式在本机检索后导入清单';
+        render();
+        return;
+      }
       state.topic = topicInput.value.trim();
       state.query = queryInput.value.trim();
       runResearch(mod);
       render();
     });
     actions.appendChild(runBtn);
+    // 服务器模式下把"为什么不能点"直接写在按钮旁边，而不是只藏在 title 里
+    if (runtimeMode === 'server') {
+      actions.appendChild(el('span', 'research-runtime-note',
+        '浏览器检索需在你自己的电脑上运行（服务器看不到验证码，也访问不了 Google Scholar）。'
+        + '本机启动后打开 http://localhost:8123/ 即可正常检索，或用「导入清单」把本机检索结果带进来。'));
+    }
     // 【待处理来源 · 2026-11-28】有来源要求人工登录/过验证码时，直接给一个按钮打开
     // 那个页面。原来只写一句「可到文献挖掘面板继续」，但用户就在九步面板里，
     // 不知道该去哪点——实测主人 2026-11-28 卡在这里。
@@ -1754,6 +1820,23 @@
         sum.appendChild(riskBox);
       }
       box.appendChild(sum);
+    }
+    // 【运行模式 · 2026-11-29】服务器部署时，浏览器检索跑不了（headless 看不到验证码、
+    // 境内够不着 Google Scholar）。这里在渲染末尾补一条说明 + 禁用检索按钮。
+    // 不在 loadRuntimeMode 回调里重画面板：render → buildResearchPanel → loadRuntimeMode
+    // → done → render 是同步环，实测把页面转崩。
+    if (runtimeMode === 'server') {
+      var actionsBox = box.querySelector('.research-actions');
+      var primary = actionsBox && actionsBox.querySelector('.status-btn-primary');
+      if (primary && primary.textContent.trim() === '检索') {
+        primary.disabled = true;
+        primary.title = '浏览器检索需要在你自己的电脑上运行（服务器上无法过验证码）';
+      }
+      if (actionsBox && !actionsBox.querySelector('.research-runtime-note')) {
+        actionsBox.appendChild(el('span', 'research-runtime-note',
+          '浏览器检索需在你自己的电脑上运行（服务器看不到验证码，也访问不了 Google Scholar）。'
+          + '本机启动后打开 http://localhost:8123/ 即可正常检索，或用「导入清单」把本机检索结果带进来。'));
+      }
     }
     return box;
   }

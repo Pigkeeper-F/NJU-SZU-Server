@@ -1140,6 +1140,16 @@ async function handleLiterature(req, res, url) {
       return sendJson(res, 202, await codex.run(data.sessionId, prepared.messages, prepared.instructions, false, extractionModel, 'literature-mining', null, null, null, { kind: 'literature-prepare' }));
     }
     if (req.method === 'POST' && route === '/api/literature/search') {
+      // 【运行模式 · 2026-11-29】服务器部署时直接拒绝浏览器检索，而不是跑到一半失败。
+      // 那台机器是 headless（看不到验证码）、境内机房（Google Scholar 不可达），
+      // 检索注定失败，只是让用户白等。主人要求：要检索就在本机跑。
+      // 这里做服务端兜底，前端被绕过也拦得住。
+      if (PUBLIC_HOSTS.length > 0) {
+        throw Object.assign(new Error(
+          '浏览器检索需要在你自己的电脑上运行：服务器上无法完成验证码，也访问不了 Google Scholar。'
+          + '请在本机启动工作台（http://localhost:8123/）检索，或用「导入清单」把检索结果带进来。'
+        ), { status: 409, code: 'RETRIEVAL_LOCAL_ONLY' });
+      }
       const data = JSON.parse(await readLiteratureBody(req, MAX_BODY_BYTES));
       // Validate legacy malformed requests first, but every new search must now
       // use a server-persisted, explicitly confirmed review and its exact stage.
@@ -1536,6 +1546,10 @@ async function handleLiterature(req, res, url) {
       const registry = require('./tools/literature-sources');
       const reachableMap = probeSourceReachability();
       return sendJson(res, 200, {
+        // 【运行模式 · 2026-11-29】顺手带回这台机器能不能跑浏览器检索。
+        // 放进这个接口是因为面板本来就要请求它，一次往返同时拿到两样东西——
+        // 另开一个接口要等异步回包，面板早就画完了，会出现"按钮时灵时不灵"。
+        runtimeMode: PUBLIC_HOSTS.length > 0 ? 'server' : 'local',
         sources: registry.executableSources().map((item) => ({
           key: item.key,
           label: item.label,
@@ -3331,6 +3345,20 @@ if (require.main === module) {
     if (req.method === 'POST' && req.url === '/api/ai/test') return guarded('/api/ai/test', handleAiTest);
     if (req.method === 'POST' && req.url === '/api/ai/compose') return guarded('/api/ai/compose', handleCompose);
     if (req.method === 'POST' && req.url === '/api/code/exec') return guarded('/api/code/exec', handleExec);
+    // 【运行模式 · 2026-11-29】必须放在顶层分派：它不属于 codex/literature 等任何
+    // 前缀，放进 handleCodex 里永远不会被调用（会落到 serveStatic 的空 403）。
+    if (req.method === 'GET' && req.url.split('?')[0] === '/api/runtime') {
+      return guarded('/api/runtime', async (request, response) => {
+        sendJson(response, 200, {
+          mode: PUBLIC_HOSTS.length > 0 ? 'server' : 'local',
+          host: String(request.headers.host || ''),
+          // 本机才有可能弹出可见浏览器、读本地登录态、过滑块
+          browserRetrieval: PUBLIC_HOSTS.length === 0,
+          publicHosts: PUBLIC_HOSTS.slice(),
+          version: { node: process.version, platform: process.platform }
+        });
+      });
+    }
     if (redirectLoopback(req, res)) return;
     if (req.method === 'GET' || req.method === 'HEAD') return serveStatic(req, res);
     res.writeHead(405, { Allow: 'GET, HEAD, POST' }); res.end();
