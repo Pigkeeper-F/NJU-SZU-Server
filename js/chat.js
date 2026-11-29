@@ -1552,12 +1552,16 @@
       runResearch(mod);
       render();
     });
+    // 【抓取归本机 · 2026-11-29 主人最终要求】服务器上不跑浏览器抓取：
+    // 那台机器 headless、过不了验证码、也够不着 Google Scholar，怎么修都是跟环境较劲。
+    // 改成：本机抓取（Chrome 直接弹出来）→ 导出清单 → 服务器导入 → 交给老师。
+    if (runtimeMode === 'server') runBtn.disabled = true;
     actions.appendChild(runBtn);
-    // 服务器上说明一次"遇到验证怎么办"，避免转到一半不知道要做什么
     if (runtimeMode === 'server') {
       actions.appendChild(el('span', 'research-runtime-note',
-        '服务器上可检索：遇到验证码或机构登录时，点「打开待处理页面」会在网页内显示浏览器画面，'
-        + '你直接在上面拖滑块/登录即可。Google Scholar 在境内机房无法访问，会自动跳过。'));
+        '文献抓取在你自己的电脑上跑（那边会直接弹出 Chrome，登录/验证都正常）：'
+        + '本机打开 http://localhost:8123/ 检索，检索完在结果区点「导出候选清单」，'
+        + '再回到这里用「导入清单」把文件传上来。服务器只负责保存和给老师看。'));
     }
     // 【待处理来源 · 2026-11-28】有来源要求人工登录/过验证码时，直接给一个按钮打开
     // 那个页面。原来只写一句「可到文献挖掘面板继续」，但用户就在九步面板里，
@@ -1652,6 +1656,22 @@
     // 人工初筛：检索完成后列出候选，勾掉不相关的再抽要点
     if (state.candidates && state.candidates.length) {
       var list = el('div', 'research-screening');
+      // 【抓取归本机 · 2026-11-29】导出候选清单：本机抓完后带到服务器导入，
+      // 这样老师能在服务器上看到检索结果，而抓取发生在能过验证码的那台机器上。
+      if (state.jobId) {
+        var exportRow = el('div', 'research-export-row');
+        var csvA = el('a', 'quiet-button research-export-btn', '导出候选清单（CSV）');
+        csvA.href = '/api/literature/download?id=' + encodeURIComponent(state.jobId) + '&name=candidates.csv';
+        csvA.setAttribute('download', 'candidates.csv');
+        var jsonA = el('a', 'quiet-button research-export-btn', '导出（JSON）');
+        jsonA.href = '/api/literature/download?id=' + encodeURIComponent(state.jobId) + '&name=candidates.json';
+        jsonA.setAttribute('download', 'candidates.json');
+        exportRow.appendChild(csvA);
+        exportRow.appendChild(jsonA);
+        exportRow.appendChild(el('span', 'research-export-hint',
+          '要在服务器上给老师看：下载后用「导入清单」传上去'));
+        list.appendChild(exportRow);
+      }
       list.appendChild(el('div', 'research-screening-title',
         '初筛：勾掉不要读的（' + state.candidates.length + ' 篇候选）'));
       for (var ci = 0; ci < state.candidates.length; ci++) {
@@ -2210,22 +2230,37 @@
     var state = uiOf(mod.id).research;
     if (!state || state.importBusy) return;
     var jobId = (mod.params && typeof mod.params.researchJobId === 'string') ? mod.params.researchJobId : '';
-    if (!jobId) {
-      state.importMessage = '还没有检索作业——先跑一次检索，再导入清单';
-      render();
-      return;
-    }
     state.importBusy = true;
     state.importMessage = '读取中…';
     render();
     var reader = new FileReader();
     reader.onload = function () {
-      researchPost('/api/literature/import', {
-        jobId: jobId,
-        source: sourceKey,
-        filename: file.name || '',
-        content: String(reader.result || '')
-      }).then(function (result) {
+      var content = String(reader.result || '');
+      // 【抓取归本机 · 2026-11-29】没有作业时先建一个"只用于导入"的空作业：
+      // /api/literature/import 要求作业已存在（要知道往哪个目录并），
+      // 而本机抓完到服务器上是"还没有作业"的状态，不能让他再跑一次抓取。
+      var ensureJob = jobId ? Promise.resolve(jobId) : researchPost('/api/literature/import-job', {
+        topic: String(state.topic || '').slice(0, 500),
+        query: String(state.query || '').slice(0, 4000),
+        sources: (Array.isArray(state.sources) && state.sources.length) ? state.sources : [sourceKey]
+      }).then(function (created) {
+        var id = created && created.job && created.job.id;
+        if (!id) throw new Error('无法创建导入作业');
+        jobId = id;
+        state.jobId = id;
+        var Store = getStore();
+        if (Store && Store.setModuleParamSilent) Store.setModuleParamSilent(mod.id, 'researchJobId', id);
+        return id;
+      });
+      return ensureJob.then(function (id) {
+        return researchPost('/api/literature/import', {
+          jobId: id,
+          source: sourceKey,
+          filename: file.name || '',
+          content: content
+        });
+      })
+.then(function (result) {
         state.importBusy = false;
         state.importMessage = '已导入 ' + ((result && result.added) || 0) + ' 条'
           + '（候选池共 ' + ((result && result.total) || 0) + ' 条）';

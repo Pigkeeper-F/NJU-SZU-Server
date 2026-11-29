@@ -1162,13 +1162,46 @@ async function handleLiterature(req, res, url) {
       const extractionModel = data.model || account.model;
       return sendJson(res, 202, await codex.run(data.sessionId, prepared.messages, prepared.instructions, false, extractionModel, 'literature-mining', null, null, null, { kind: 'literature-prepare' }));
     }
+    // 【抓取归本机 · 2026-11-29】POST /api/literature/import-job
+    // 建一个"只用于导入"的空作业，不触发任何检索。
+    // 为什么需要：`/api/literature/import` 要求作业已存在（那样才知道往哪个目录并），
+    // 而本机抓完清单后到服务器上是"还没有作业"的状态——总不能让服务器再跑一次抓取。
+    // 用 preparation.basis 让 scholar.start 走"建作业但不执行"的分支（见 literature-connector
+    // 的 preparation?.basis），拿到的作业状态是 needs_attention、可安全导入。
+    if (req.method === 'POST' && route === '/api/literature/import-job') {
+      const data = JSON.parse(await readLiteratureBody(req, 16 * 1024));
+      const topic = typeof data.topic === 'string' ? data.topic.trim().slice(0, 500) : '';
+      const sources = Array.isArray(data.sources)
+        ? data.sources.filter((key) => typeof key === 'string' && key).slice(0, 10)
+        : ['cnki'];
+      if (!sources.length) throw new Error('至少选择一个来源');
+      const config = normalizeLiteratureConfig({
+        topic: topic || '导入清单',
+        query: typeof data.query === 'string' && data.query.trim() ? data.query.trim().slice(0, 4000) : '（本机检索后导入）',
+        sources,
+        sourceQueries: {},
+        limit: 10
+      }, { executable: true });
+      const job = scholar.start(config, false, 'discover', null, {
+        basis: {
+          kind: 'import-only',
+          note: '本机检索完成后导入清单；服务器不执行抓取',
+          createdAt: new Date().toISOString()
+        }
+      });
+      return sendJson(res, 201, { job });
+    }
     if (req.method === 'POST' && route === '/api/literature/search') {
-      // 【服务器也检索 · 2026-11-29 主人改口】原本在服务器部署时直接拒绝检索，
-      // 理由是 headless 看不到验证码、Scholar 够不着。但主人要"给老师看到"，
-      // 老师不会在本机起服务，所以服务器必须能跑。
-      // 现在放行；需要人工验证时靠远程操作面板（/api/literature/browser-live）
-      // 在网页里过滑块。Scholar 仍会被可达性探测跳过（境内不可达是死路），
-      // 那条逻辑在 literature_reachability，与本开关无关。
+      // 【抓取归本机 · 2026-11-29 主人最终要求】服务器不再跑浏览器抓取：
+      // 那台机器 headless、过不了验证码、够不着 Google Scholar，怎么修都是跟环境较劲。
+      // 本机抓取 → 导出候选清单 → 服务器用 /api/literature/import-job + /import 收下。
+      // 这里明确拒绝，避免用户白等几十秒再失败。
+      if (PUBLIC_HOSTS.length > 0) {
+        throw Object.assign(new Error(
+          '文献抓取请在你自己的电脑上跑：本机打开 http://localhost:8123/ 检索（那边会直接弹出 Chrome，'
+          + '登录和验证码都正常），检索完点「导出候选清单」，再回到这里用「导入清单」把文件传上来。'
+        ), { status: 409, code: 'RETRIEVAL_LOCAL_ONLY' });
+      }
       const data = JSON.parse(await readLiteratureBody(req, MAX_BODY_BYTES));
       // Validate legacy malformed requests first, but every new search must now
       // use a server-persisted, explicitly confirmed review and its exact stage.

@@ -39,7 +39,20 @@ class LiteratureAuxiliary {
       throw failure('该任务已有提取字段确认，请另建同库任务导入，保留原结果。');
     }
     const confirmedImport = importing && state.config?.researchPlan && fs.existsSync(path.join(dir, 'research-basis.json'));
-    if (!confirmedImport && !fs.existsSync(path.join(dir, 'candidates.json'))) throw failure('当前任务没有候选清单。');
+    // 【抓取归本机 · 2026-11-29】"只用于导入"的空作业：服务器不跑抓取，
+    // 用户在本机检索完把清单传上来。这种作业一开始没有 candidates.json
+    // （第一次导入时由导入脚本创建），所以不能套用"必须有候选清单"的校验。
+    // 判据是 research-basis.json 里写明 kind='import-only'——只认这个标记，
+    // 普通作业缺 candidates.json 仍然照原样拒绝。
+    let importOnly = false;
+    if (importing && fs.existsSync(path.join(dir, 'research-basis.json'))) {
+      try {
+        const basis = JSON.parse(fs.readFileSync(path.join(dir, 'research-basis.json'), 'utf8'));
+        importOnly = basis && basis.kind === 'import-only';
+      } catch (_) { importOnly = false; }
+    }
+    if (!confirmedImport && !importOnly && !fs.existsSync(path.join(dir, 'candidates.json'))) throw failure('当前任务没有候选清单。');
+    if (importOnly) return live || this.scholar.loadPersisted(id);
     if (importing) {
       if (confirmedImport) {
         if (['extraction', 'validation', 'export', 'confirmations.json'].some(name => fs.existsSync(path.join(dir, name)))) throw failure('该任务已有提取或分析产物，请另建同库任务导入，保留原结果。');
