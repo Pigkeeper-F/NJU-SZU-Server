@@ -1100,7 +1100,7 @@
         // ② 静默写入（setModuleParamSilent）：走 setModuleParam 会 emit，
         //    App 订阅到就全量重渲染，输入框被重建 —— 于是"只能输入一个字"、
         //    还伴随页面跳回顶部（实测主人报的就是这两个症状）。
-        if (state.__draftTimer) clearTimeout(state.__draftTimer);
+        if (state.__draftTimer) { clearTimeout(state.__draftTimer); state.__draftTimer = null; }
         var run = function () {
           var Store = getStore();
           if (!Store) return;
@@ -1117,8 +1117,33 @@
           });
         };
         if (immediate === true) run();
-        else state.__draftTimer = setTimeout(function () { state.__draftTimer = null; run(); }, 600);
+        else state.__draftTimer = setTimeout(function () { state.__draftTimer = null; run(); }, 250);
       };
+
+      // 【防丢失 · 2026-11-29】600ms 防抖窗口内刷新/关标签，未落盘的输入就没了
+      // （实测：打完字立刻刷新 → draft 为 null，检索式全丢）。
+      // 页面卸载前强制 flush 一次。用 pagehide 而不只是 beforeunload：
+      // 移动端/切后台时 beforeunload 不触发，pagehide 更可靠。
+      state.__flushDraft = function () {
+        if (state.__draftTimer) { clearTimeout(state.__draftTimer); state.__draftTimer = null; }
+        var Store = getStore();
+        if (!Store) return;
+        var write = Store.setModuleParamSilent || Store.setModuleParam;
+        if (typeof write !== 'function') return;
+        write.call(Store, mod.id, 'researchDraft', {
+          topic: String(state.topic || ''),
+          query: String(state.query || ''),
+          perSource: state.perSource || {},
+          sources: Array.isArray(state.sources) ? state.sources.slice() : ['google-scholar'],
+          searchMode: state.searchMode,
+          stopMode: state.stopMode,
+          perSourceLimit: state.perSourceLimit
+        });
+      };
+      if (typeof root.addEventListener === 'function') {
+        root.addEventListener('pagehide', state.__flushDraft);
+        root.addEventListener('beforeunload', state.__flushDraft);
+      }
     }
 
     if (!literatureSourceCache) {
