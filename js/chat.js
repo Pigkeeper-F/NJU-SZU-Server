@@ -1499,25 +1499,42 @@
     // 【待处理来源 · 2026-11-28】有来源要求人工登录/过验证码时，直接给一个按钮打开
     // 那个页面。原来只写一句「可到文献挖掘面板继续」，但用户就在九步面板里，
     // 不知道该去哪点——实测主人 2026-11-28 卡在这里。
+    // 【远程操作 · 2026-11-29】服务器上的浏览器是 headless 的，"打开页面"等于什么都没发生
+    // （实测主人点了就是这个反应）。改为在网页内嵌画面 + 转发鼠标，直接在这里过验证。
     if (state.pendingLogin && state.pendingLogin.jobId) {
       var openBtn = el('button', 'quiet-button research-open-pending',
         '打开待处理页面（' + state.pendingLogin.labels.join('、') + '）');
       openBtn.type = 'button';
       openBtn.title = state.pendingLogin.needsVerification
-        ? '在该页面完成验证码后回到这里点「检索」继续'
-        : '在该页面登录机构账号后回到这里点「检索」继续';
+        ? '在面板里直接拖动滑块完成验证，然后回来点「检索」继续'
+        : '在面板里登录机构账号，然后回来点「检索」继续';
       openBtn.addEventListener('click', function () {
         openBtn.disabled = true;
         openBtn.textContent = '正在打开…';
         researchPost('/api/literature/browser', { id: state.pendingLogin.jobId })
-          .then(function (result) {
-            state.message = '已打开「' + ((result && result.label) || '待处理页面') + '」，'
-              + (state.pendingLogin.needsVerification ? '完成验证码' : '登录') + '后回来点「检索」继续';
+          .then(function () {
+            // 先把服务器上的那个标签页调到前台，再打开内嵌面板
+            var live = root.BrowserLive;
+            if (live && typeof live.open === 'function') {
+              live.open({
+                title: '远程操作检索浏览器 · ' + state.pendingLogin.labels.join('、'),
+                hint: state.pendingLogin.needsVerification
+                  ? '在下面的画面里直接拖动滑块完成验证；通过后关掉本窗口，回来点「检索」继续。'
+                  : '在下面的画面里登录机构账号；登录完成后关掉本窗口，回来点「检索」继续。'
+              });
+              state.message = '已在远程面板中打开「' + state.pendingLogin.labels.join('、') + '」，处理完回来点「检索」继续';
+            } else {
+              state.message = '已打开「' + state.pendingLogin.labels.join('、') + '」，完成验证后回来点「检索」继续';
+            }
           })
           .catch(function (error) {
             state.message = '打开待处理页面失败：' + ((error && error.message) || '网络异常');
           })
-          .then(function () { render(); });
+          .then(function () {
+            openBtn.disabled = false;
+            openBtn.textContent = '打开待处理页面（' + state.pendingLogin.labels.join('、') + '）';
+            render();
+          });
       });
       actions.appendChild(openBtn);
     }

@@ -36,6 +36,10 @@ const ROOT = __dirname;
 const codex = new CodexBridge(ROOT);
 const cleaning = new CleaningTasks(ROOT, codex, { recover: require.main === module });
 const sourceDownloads = new SourceDownloads(ROOT, codex, { recover: require.main === module });
+// 【远程操作检索浏览器 · 2026-11-29】把 headless 浏览器的画面与输入搬到网页里。
+const { BrowserBridge } = require('./tools/literature-browser-bridge');
+const browserBridge = new BrowserBridge(ROOT);
+
 const scholar = new LiteratureConnector(ROOT, {
   screen: (job, python, onEvent, signal, scope = {}) => require('./tools/literature-screening-pipeline').runScreeningPipeline({
     root: ROOT, bridge: codex, job, onEvent, signal,
@@ -1404,6 +1408,46 @@ async function handleLiterature(req, res, url) {
       const data = JSON.parse(await readLiteratureBody(req, 4 * 1024));
       if (!data || typeof data !== 'object' || Object.keys(data).some(key => key !== 'id')) throw new Error('只需提供当前检索任务标识');
       return sendJson(res, 200, await scholar.openLogin(data.id));
+    }
+    // 【远程操作检索浏览器 · 2026-11-29】服务器上的检索浏览器是 headless 的，
+    // 「打开待处理页面」之后用户看不到任何东西（实测主人点了就是这个反应）。
+    // 这三个接口把浏览器画面传进网页、把鼠标动作转发回去，零客户端即可过滑块/登录。
+    // 安全边界：
+    //   · 只操作已在本机运行的浏览器（CDP），不新建上下文、不读凭据；
+    //   · 导航白名单由 Python 侧按注册表 probeUrl 推导，拒绝任意 URL；
+    //   · 截图只在内存里转 base64 回传，不落盘；
+    //   · 同一时间只允许一个前端连接（下一个人接管时前一个自动失效）。
+    if (req.method === 'POST' && route === '/api/literature/browser-live') {
+      const data = JSON.parse(await readLiteratureBody(req, 8 * 1024));
+      if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('参数格式不正确');
+      const op = String(data.op || '');
+      if (op === 'targets') return sendJson(res, 200, await browserBridge.targets());
+      if (op === 'attach') return sendJson(res, 200, await browserBridge.attach(Number(data.index) || 0));
+      if (op === 'shot') return sendJson(res, 200, await browserBridge.shot(Number(data.quality) || 70));
+      if (op === 'act') {
+        const action = String(data.action || '');
+        const allowed = ['click', 'move', 'down', 'up', 'drag', 'type', 'key'];
+        if (!allowed.includes(action)) throw new Error('不支持的鼠标/键盘动作');
+        const payload = { op: action };
+        for (const key of ['x', 'y', 'x1', 'y1', 'x2', 'y2']) {
+          if (data[key] != null) {
+            const value = Number(data[key]);
+            if (!Number.isFinite(value) || Math.abs(value) > 10000) throw new Error('坐标超出范围');
+            payload[key] = value;
+          }
+        }
+        if (data.steps != null) payload.steps = Math.max(8, Math.min(Number(data.steps) || 30, 120));
+        if (data.text != null) payload.text = String(data.text).slice(0, 2000);
+        if (data.key != null) payload.key = String(data.key).slice(0, 40);
+        return sendJson(res, 200, await browserBridge.act(payload));
+      }
+      if (op === 'url') {
+        // 白名单在 Python 侧校验，这里只做长度与协议粗筛
+        const target = String(data.url || '');
+        if (!/^https?:\/\//i.test(target) || target.length > 2048) throw new Error('只接受 http(s) 地址');
+        return sendJson(res, 200, await browserBridge.act({ op: 'url', url: target }, 50000));
+      }
+      throw new Error('未知操作');
     }
     // 【账号与权限 · 2026-11-05，2026-11-06 扩五库】任务开始前主动打开官方登录/购买页，
     // 或读取当前登录身份。只接受白名单目标，不接受任意 URL；不读凭据、不代填、不代付。
