@@ -52,11 +52,28 @@ def _dependencies():
 
 
 def ensure_browser():
-    """Idempotently start/reuse the original persistent profile launcher."""
+    """Idempotently start/reuse the original persistent profile launcher.
+
+    失败时给出可执行的下一步，而不是一句"未启动"——用户看不懂该做什么。
+    """
     _, browser = _dependencies()
     result = browser.launch()
-    if result.get("status") not in ("launched", "already_running"):
-        raise RuntimeError("本机检索浏览器未启动。")
+    status = result.get("status")
+    if status in ("launched", "already_running"):
+        return
+    # launch_timeout 表示进程起来了但 15 秒内 CDP 没响应：多半是 profile 被占用
+    # 或上一次的浏览器还卡着（实测 Windows 上强杀后 SingletonLock 会残留）。
+    if status == "launch_timeout":
+        raise RuntimeError(
+            "检索浏览器启动超时。请关掉所有由本工作台打开的 Chromium 窗口后重试；"
+            "如果反复失败，删除 "
+            + str(browser.USER_DATA_DIR / "SingletonLock") + " 再试。"
+        )
+    raise RuntimeError(
+        "检索浏览器没能启动（" + str(status or "未知原因") + "）。"
+        "可手动运行一次：python SOC-database-pipeline-clean/.codex/skills/"
+        "soc-paper-fetch/scripts/browser.py launch，看具体报错。"
+    )
 
 
 @contextmanager

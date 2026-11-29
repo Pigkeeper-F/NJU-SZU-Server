@@ -3415,6 +3415,28 @@ if (require.main === module) {
     if (req.method === 'GET' || req.method === 'HEAD') return serveStatic(req, res);
     res.writeHead(405, { Allow: 'GET, HEAD, POST' }); res.end();
   }).listen(PORT, HOST, () => console.log('Flow Agent server started: http://localhost:' + PORT));
+  // 【浏览器预热 · 2026-11-29】检索 worker 有 60 秒硬超时，而"启动 Chrome"本身
+  // 就要好几秒（冷启动更久）。原来是在 worker 里才拉起浏览器，一旦启动慢就撞超时，
+  // 用户看到的是「检索浏览器操作未完成」（主人实测）。
+  // 改成服务启动时后台预热：等用户点检索时它已经跑着，worker 直接复用。
+  // 只在本机预热——服务器没有桌面，那里根本不跑抓取（见 /api/literature/search）。
+  if (PUBLIC_HOSTS.length === 0) {
+    setTimeout(() => {
+      try {
+        const { spawn } = require('node:child_process');
+        const python = [process.env.WORKBENCH_PYTHON, path.join(ROOT, '.venv', 'Scripts', 'python.exe'),
+          path.join(ROOT, '.venv', 'bin', 'python')].find(file => file && fs.existsSync(file)) || 'python';
+        const child = spawn(python, ['-u', path.join(ROOT, 'SOC-database-pipeline-clean', '.codex', 'skills',
+          'soc-paper-fetch', 'scripts', 'browser.py'), 'launch'], {
+          cwd: ROOT, windowsHide: true, detached: true, stdio: 'ignore'
+        });
+        child.unref();
+        if (console && console.log) console.log('[server] 已在后台预热检索浏览器');
+      } catch (error) {
+        if (console && console.warn) console.warn('[server] 检索浏览器预热失败（不影响启动）:', error && error.message);
+      }
+    }, 2500).unref?.();
+  }
   function shutdown() { sourceDownloads.close(); codex.close(); server.close(); }
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
