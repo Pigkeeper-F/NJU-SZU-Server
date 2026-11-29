@@ -257,11 +257,24 @@ _SNAPSHOT_JS = r"""/* literature_snapshot */ ({source, limit}) => {
     resultContainer = !!document.querySelector('#gs_res_ccl_mid,#gs_res_ccl');
     noResults = /did not match any articles|no results found|找不到和您查询|没有找到与您/i.test(visibleText('#gs_res_ccl_mid,#gs_res_ccl'));
   } else if (source === 'cnki') {
-    for (const sel of ['.result-table-list tbody tr','table.result-table-list tr','.search-table tr']) {
+    // 【知网 DOM 变更 · 2026-11-29】知网把结果容器从 `.result-table-list`
+    // 改成了 `.resultlist`（去横杠、去 table），且整页不再用 <table>/<tr>。
+    // 实测：检索成功但 table 数=0、tr 数=0、`.result-table-list` 匹配不到，
+    // 于是被判成"未知状态"→ 前端显示「需要人工验证」——用户明明已经登录、
+    // 检索也真的跑了。把新旧选择器都列上，并保留 table 形式兜老页面。
+    for (const sel of ['.resultlist .result-table-list tbody tr','.result-table-list tbody tr',
+                       'table.result-table-list tr','.search-table tr','.resultlist li']) {
       rows = Array.from(document.querySelectorAll(sel)); if (rows.length) break;
     }
-    resultContainer = !!document.querySelector('.result-table-list,.search-table,.result-list');
-    noResults = /未找到|没有找到|暂无检索结果|检索结果为\s*0|共\s*0\s*条|0\s*条结果/i.test(visibleText('.no-result,.no-results,.no-data,.nodata,.result-tip,.result-blank,.result-count,.pagerTitleCell,.search-result'));
+    resultContainer = !!document.querySelector(
+      '.resultlist,.result-table-list,.search-table,.result-list,#gridTable');
+    // 「暂无分组结果」是知网现在的"无结果"文案（不是验证码，也不是故障）。
+    // 注意不能用 visibleText：.resultlist 的父层可能是隐藏的，过滤后读不到文字
+    // （实测 innerText 有值但 visibleText 返回空 → noResults 永远 false）。
+    // 这里直接读 textContent，文案本身就是明确信号。
+    const cnkiEmptyText = Array.from(document.querySelectorAll('.resultlist,.no-result,.no-results,.no-data,.nodata,.result-tip,.result-blank,.result-count,.pagerTitleCell,.search-result'))
+      .map(el => (el.textContent || '') + ' ' + (el.innerText || '')).join(' ');
+    noResults = /未找到|没有找到|暂无检索结果|暂无分组结果|检索结果为\s*0|共\s*0\s*条|0\s*条结果/i.test(cnkiEmptyText);
   } else {
     for (const sel of ['app-record','app-summary-record','.summary-record','[data-ta="summary-record"]']) {
       rows = Array.from(document.querySelectorAll(sel)); if (rows.length) break;
@@ -528,7 +541,14 @@ def _navigate_scholar_checkpoint(page, query, position):
 def _auth_reason(page, snapshot):
     if snapshot.get("service_error") == "wos_timeout_524":
         return None  # An explicit upstream timeout is not a login/challenge.
-    if snapshot.get("captcha"):
+    # 【验证码误判 · 2026-11-29】知网页脚常驻一句「拖动下方拼图完成验证 / 安全验证」，
+    # 它出现在 innerText 里但元素不可见（隐藏的弹层模板）。原来单靠文本正则就把
+    # "检索成功"判成 verification —— 用户明明已登录、结果也出来了，却让他去过滑块。
+    #
+    # 判据修正：**只要页面给出了明确的结果状态（有结果容器 / 无结果文案），
+    # 就不算验证码**。真正需要人工过验证时，页面是没有结果容器的。
+    page_state_known = bool(snapshot.get("resultContainer")) or bool(snapshot.get("noResults"))
+    if snapshot.get("captcha") and not page_state_known:
         return "verification"
     if snapshot.get("rateLimited"):
         return "rate_limited"
@@ -624,7 +644,7 @@ def _first_visible(page, selectors):
 def _wait_results(page, source):
     selectors = {
         "google-scholar": '.gs_r,#gs_res_ccl_mid,#gs_captcha_ccl',
-        "cnki": '.result-table-list,.search-table,.no-result,.no-data,input[type="password"]',
+        "cnki": '.resultlist,.result-table-list,.search-table,.no-result,.no-data,input[type="password"]',
         "web-of-science": ':is(app-record,app-summary-record,.summary-record,[data-ta="summary-record"]) :is(a[data-ta="summary-record-title-link"],a.summary-title,h3 a,.title a,a[href*="/full-record/"]),app-no-results,[data-ta="no-results"],input[type="password"]',
     }
     try:
