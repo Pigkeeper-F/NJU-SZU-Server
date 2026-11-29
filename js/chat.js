@@ -1944,17 +1944,52 @@
       searchConfig.perSourceLimit = state.stopMode === 'end' ? null : Number(state.perSourceLimit || 100);
     }
 
-    // 【逐项核查 · 2026-11-26】服务端 /api/literature/search 强制要求 reviewId，
-    // 而 reviewId 只能由人工逐项确认产生。九步面板原来没有这个入口，
-    // 于是点「检索」必然报「请先完成逐项核查」——按钮看起来是死的。
-    // 现在先弹核查；确认完拿到凭证才继续，取消就什么都不做。
+    // 【继续而非重跑 · 2026-11-29】点检索永远 start() 会新建作业从第一个来源重跑，
+    // 于是"我明明登录了、验证也过了"的进度作废，又让人拖滑块（主人实测）。
+    // 先看现有作业是不是还在等同一份配置的人工处理；是就带 resumeCurrent 继续它，
+    // 只重读那个已登录/已验证的标签页（服务端会传 --scrape-current）。
+    var prevJobId = (state.pendingLogin && state.pendingLogin.jobId)
+      || (mod.params && typeof mod.params.researchJobId === 'string' ? mod.params.researchJobId : '');
+    var readiness = prevJobId
+      ? researchGet('/api/literature/candidates?id=' + encodeURIComponent(prevJobId)).catch(function () { return null; })
+      : Promise.resolve(null);
+
+    readiness.then(function (data) {
+      var waiting = (data && Array.isArray(data.sources)) ? data.sources.filter(function (meta) {
+        var status = String((meta && meta.status) || '');
+        return meta && status !== 'ok' && status !== 'no_results'
+          && (meta.reason === 'verification' || meta.reason === 'login');
+      }) : [];
+      if (!waiting.length) {
+        askReviewThenStart(mod, state, searchConfig, false);
+        return;
+      }
+      // 核对配置是否一致：不一致就不能续跑（那是另一个检索任务了）
+      var sameConfig = true;
+      try {
+        var saved = (data && data.config) || null;
+        if (saved && Array.isArray(saved.sources)) {
+          sameConfig = String(saved.query || '') === String(searchConfig.query || '')
+            && saved.sources.join(',') === searchConfig.sources.join(',');
+        }
+      } catch (e) { sameConfig = true; }
+      if (!sameConfig) { askReviewThenStart(mod, state, searchConfig, false); return; }
+      state.message = '继续上一轮（' + waiting.map(function (m) { return m.label || m.source_key; }).join('、')
+        + ' 已登录/已验证，只重读那一页，不再重新验证）…';
+      render();
+      askReviewThenStart(mod, state, searchConfig, true);
+    });
+  }
+
+  /** 弹逐项核查，拿到凭证后开始检索。resumeCurrent=true 时只重读已处理的页面。 */
+  function askReviewThenStart(mod, state, searchConfig, resumeCurrent) {
     var reviewGate = root.ResearchRuleReview;
     if (!reviewGate || typeof reviewGate.open !== 'function') {
       state.message = '逐项核查组件未加载，无法开始检索（请刷新页面）';
       render();
       return;
     }
-    state.message = '请先逐项核查检索配置…';
+    state.message = resumeCurrent ? '继续上一轮，请确认配置未变…' : '请先逐项核查检索配置…';
     render();
     reviewGate.open(searchConfig, 'discover', '').then(function (ticket) {
       if (!ticket) {                      // 用户取消：恢复原状，不制造假进度
@@ -1962,7 +1997,7 @@
         render();
         return;
       }
-      startResearchSearch(mod, state, searchConfig, ticket);
+      startResearchSearch(mod, state, searchConfig, ticket, resumeCurrent === true);
     }).catch(function (error) {
       state.message = '核查失败：' + (error && error.message ? error.message : '未知错误');
       render();
@@ -1970,7 +2005,7 @@
   }
 
   /** 真正发起检索（拿到核查凭证之后）。 */
-  function startResearchSearch(mod, state, searchConfig, ticket) {
+  function startResearchSearch(mod, state, searchConfig, ticket, resumeCurrent) {
     var sources = searchConfig.sources.slice();
     state.busy = true;
     state.phase = '正在检索 ' + sources.map(researchSourceLabel).join('、');
@@ -1994,6 +2029,8 @@
       : '4 分钟';
     // 【逐项核查 · 2026-11-26】带上核查凭证：服务端据此确认"这份配置被人逐项看过"。
     // reviewRevision 也要带，服务端会核对版本，防止确认后被改过。
+    // 【继续而非重跑 · 2026-11-29】resumeCurrent=true 时服务端会传 --scrape-current，
+    // 只重读那个已经登录/已验证的标签页，不再从头跑一遍。
     researchPost('/api/literature/search', {
       config: searchConfig,
       reviewId: ticket.reviewId,
@@ -2001,7 +2038,8 @@
       sessionId: ticket.sessionId || '',
       // workspaceId 必须显式给字符串：不传是 undefined，服务端 text() 校验会判 400
       workspaceId: '',
-      until: ticket.until || 'discover'
+      until: ticket.until || 'discover',
+      resumeCurrent: resumeCurrent === true
     }, state.abort.signal).then(function (started) {
       jobId = started && started.id ? started.id : '';
       if (!jobId) throw new Error('检索作业没有返回标识');

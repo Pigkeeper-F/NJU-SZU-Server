@@ -327,35 +327,58 @@ function sendJson(res, status, value) {
 // 结果进程内缓存：同一台机器的网络状况不会每秒钟变，而 /sources 是高频接口。
 // 探测交给 Python（tools/literature_reachability.py），与检索时用的是同一份逻辑，
 // 避免"勾选时显示可用、真检索却跳过"这种前后不一致。
+// 【可达性探测 · 2026-11-29 改异步】原来用 spawnSync，最长阻塞 20 秒，而
+// /api/literature/sources 每个请求都会调它 —— 第一个请求卡住时后面全排队超时，
+// 界面上就是「检索来源 正在读取可用来源…」一直转（主人实测要刷新才好）。
+// 现在：只读缓存，后台异步刷新。首次没有缓存时立即返回空 map（按全部可达处理），
+// 探测结果下一次请求生效。
 let sourceReachabilityCache = { at: 0, map: null };
+let sourceReachabilityProbing = false;
 const SOURCE_REACHABILITY_TTL_MS = 10 * 60 * 1000;
 
 function probeSourceReachability() {
   const now = Date.now();
-  if (sourceReachabilityCache.map && now - sourceReachabilityCache.at < SOURCE_REACHABILITY_TTL_MS) {
-    return sourceReachabilityCache.map;
-  }
-  let map = {};
-  try {
-    const { spawnSync } = require('node:child_process');
+  const fresh = sourceReachabilityCache.map && now - sourceReachabilityCache.at < SOURCE_REACHABILITY_TTL_MS;
+  if (!fresh && !sourceReachabilityProbing) {
+    sourceReachabilityProbing = true;
+    const { spawn } = require('node:child_process');
     const python = process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
-    const probe = spawnSync(python, [
-      '-c',
-      'import sys, json; sys.path.insert(0, "tools");'
-      + 'import literature_reachability as r;'
-      + 'print(json.dumps({k: r.reachable(k)[0] for k in r._probe_hosts()}))'
-    ], { cwd: ROOT, timeout: 20000, encoding: 'utf8' });
-    if (probe.status === 0 && probe.stdout) {
-      const parsed = JSON.parse(probe.stdout);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) map = parsed;
+    let out = '';
+    let child;
+    try {
+      child = spawn(python, [
+        '-c',
+        'import sys, json; sys.path.insert(0, "tools");'
+        + 'import literature_reachability as r;'
+        + 'print(json.dumps({k: r.reachable(k)[0] for k in r._probe_hosts()}))'
+      ], { cwd: ROOT, windowsHide: true });
+    } catch (error) {
+      sourceReachabilityProbing = false;
+      child = null;
     }
-  } catch (error) {
-    // 探测失败就当作全部可达：宁可让用户点了再看到明确错误，
-    // 也不要因为探测本身出错而禁用整个来源列表。
-    if (console && console.warn) console.warn('[server] 来源可达性探测失败，按全部可达处理:', error && error.message);
+    if (child) {
+      const timer = setTimeout(() => { try { child.kill(); } catch (_) { /* 忽略 */ } }, 25000);
+      if (timer.unref) timer.unref();
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (chunk) => { out += chunk; });
+      const finish = () => {
+        clearTimeout(timer);
+        sourceReachabilityProbing = false;
+        try {
+          const parsed = JSON.parse(out);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            sourceReachabilityCache = { at: Date.now(), map: parsed };
+          }
+        } catch (_) {
+          // 探测失败就沿用旧缓存（或空 = 全部可达），不阻塞用户
+        }
+      };
+      child.on('close', finish);
+      child.on('error', finish);
+    }
   }
-  sourceReachabilityCache = { at: now, map };
-  return map;
+  // 立刻返回现有缓存；没有就是空对象（= 全部可达，不拦用户）
+  return sourceReachabilityCache.map || {};
 }
 
 function readBody(req, limit = MAX_BODY_BYTES, binary = false) {
