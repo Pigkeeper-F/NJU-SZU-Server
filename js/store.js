@@ -1059,6 +1059,26 @@
       var encoded;
       try { encoded = JSON.stringify(value); } catch (e) { return false; }
       if (typeof encoded !== 'string' || encoded.length > 8000) return false;
+      // 【防覆盖 · 2026-11-29】绝不用"全空的新值"盖掉"有内容的旧值"。
+      // 实测：刷新/切标签时若用空状态写一次，之前存好的草稿就永久丢了
+      // （`topic` 变空、`plan`/`result` 变 null），而用户什么都没做。
+      var previous = mod.params[key];
+      if (previous && typeof previous === 'object' && !Array.isArray(previous)) {
+        var prevHasContent = Object.keys(previous).some(function (k) {
+          var v = previous[k];
+          if (typeof v === 'string') return v.trim() !== '';
+          if (v && typeof v === 'object') return Object.keys(v).length > 0 || (Array.isArray(v) && v.length > 0);
+          return v !== null && v !== undefined;
+        });
+        var nextHasContent = Object.keys(value).some(function (k) {
+          var v = value[k];
+          if (typeof v === 'string') return v.trim() !== '';
+          if (Array.isArray(v)) return v.length > 0;
+          if (v && typeof v === 'object') return Object.keys(v).length > 0;
+          return v !== null && v !== undefined;
+        });
+        if (prevHasContent && !nextHasContent) return false;   // 拒绝清空
+      }
       try { mod.params[key] = JSON.parse(encoded); } catch (e) { return false; }
     } else {
       mod.params[key] = '';

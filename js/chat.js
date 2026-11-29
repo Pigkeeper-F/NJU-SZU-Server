@@ -1106,6 +1106,15 @@
         state.stopMode = saved.stopMode === 'end' ? 'end' : 'count';
         state.perSourceLimit = Number(saved.perSourceLimit) || 100;
       }
+      // 【保存生成结果 · 2026-11-29】把生成结果也恢复回来。
+      // 这些是用户花时间等出来的（检索式方案几十秒、调研结果几分钟），
+      // 刷新丢掉最心疼。只在内存为空时恢复，避免覆盖正在进行的操作。
+      if (!state.plan && saved.plan && typeof saved.plan === 'object') state.plan = saved.plan;
+      if (!state.result && saved.result && typeof saved.result === 'object') state.result = saved.result;
+      if (!state.expandCandidates && Array.isArray(saved.expandCandidates) && saved.expandCandidates.length) {
+        state.expandCandidates = saved.expandCandidates;
+      }
+      if (!state.expandSeed && typeof saved.expandSeed === 'string') state.expandSeed = saved.expandSeed;
     }
 
     // 【待处理来源 · 2026-11-28】刷新后要能接着处理"等人工验证"的那一步。
@@ -1134,12 +1143,70 @@
         .catch(function () { /* 拉不到就算了，不打扰用户 */ });
     }
 
-    /** 把当前输入写回模块参数（防抖 600ms，且静默写入）。 */
+    /** 把当前输入写回模块参数（防抖 250ms，且静默写入）。 */
     if (!state.__draftBound) {
       state.__draftBound = true;
+      // 统一构造要落盘的字段。抽出来是为了让"防抖写"和"卸载前 flush"用同一份逻辑，
+      // 避免两处字段不一致（之前就出现过只有一处写了新字段的隐患）。
+      state.__draftPayload = function () {
+        var payload = {
+          topic: String(state.topic || ''),
+          query: String(state.query || ''),
+          perSource: state.perSource || {},
+          sources: Array.isArray(state.sources) ? state.sources.slice() : ['google-scholar'],
+          searchMode: state.searchMode,
+          stopMode: state.stopMode,
+          perSourceLimit: state.perSourceLimit,
+          // 【保存生成结果 · 2026-11-29 主人要求】原来只存输入，一刷新
+          // "刚生成好的检索式方案/调研结果/以文献找文献的结果"全没了，
+          // 用户得重新花几十秒到几分钟跑一遍。这些结果本身不大，一起存下来。
+          // 注意：不存 candidates（可能上千条）——那个靠 researchJobId 从服务端重拉。
+          plan: state.plan || null,
+          result: state.result || null,
+          expandCandidates: Array.isArray(state.expandCandidates) ? state.expandCandidates.slice(0, 200) : null,
+          expandSeed: String(state.expandSeed || '')
+        };
+        // 【体积控制 · 2026-11-29】Store 侧单参数上限 8000 字符，超了会**静默丢弃整个草稿**
+        // （什么都不存，用户以为存上了）。所以这里主动裁剪：
+        // 调研结果优先保留统计与结论字段，列表按条数递减，直到塞得下。
+        var encoded = '';
+        try { encoded = JSON.stringify(payload); } catch (e) { encoded = ''; }
+        if (encoded && encoded.length > 7000) {
+          var trimmed = JSON.parse(JSON.stringify(payload));
+          // ① 先砍长列表
+          var lists = ['notes', 'gaps', 'risks', 'matrix'];
+          for (var li = 0; li < lists.length; li++) {
+            var key = lists[li];
+            if (trimmed.result && Array.isArray(trimmed.result[key])) {
+              trimmed.result[key] = trimmed.result[key].slice(0, 3);
+              try { encoded = JSON.stringify(trimmed); } catch (e2) { break; }
+              if (encoded.length <= 7000) return trimmed;
+            }
+          }
+          // ② 再砍待选列表
+          if (Array.isArray(trimmed.expandCandidates)) {
+            trimmed.expandCandidates = trimmed.expandCandidates.slice(0, 10);
+            try { encoded = JSON.stringify(trimmed); } catch (e3) { /* 忽略 */ }
+            if (encoded && encoded.length <= 7000) return trimmed;
+          }
+          // ③ 最后放弃调研结果本身（方案和输入保住，那几个更常用）
+          if (trimmed.result) {
+            trimmed.result = { truncated: true, meta: (payload.result && payload.result.meta) || {} };
+            try {
+              encoded = JSON.stringify(trimmed);
+              if (encoded.length <= 7000) return trimmed;
+            } catch (e4) { /* 忽略 */ }
+          }
+          // ④ 还超就只存输入
+          delete trimmed.plan; delete trimmed.result; delete trimmed.expandCandidates;
+          trimmed.__resultsDropped = true;
+          return trimmed;
+        }
+        return payload;
+      };
       state.__saveDraft = function (immediate) {
         // ① 防抖：连打时不要每个字符都写一次 localStorage。
-        //    勾选框/下拉这类"点一下就定下来"的传 true 立即写。
+        //    勾选/下拉/生成结果是"点一下就定下来"的，传 true 立即写。
         // ② 静默写入（setModuleParamSilent）：走 setModuleParam 会 emit，
         //    App 订阅到就全量重渲染，输入框被重建 —— 于是"只能输入一个字"、
         //    还伴随页面跳回顶部（实测主人报的就是这两个症状）。
@@ -1149,15 +1216,7 @@
           if (!Store) return;
           var write = Store.setModuleParamSilent || Store.setModuleParam;
           if (typeof write !== 'function') return;
-          write.call(Store, mod.id, 'researchDraft', {
-            topic: String(state.topic || ''),
-            query: String(state.query || ''),
-            perSource: state.perSource || {},
-            sources: Array.isArray(state.sources) ? state.sources.slice() : ['google-scholar'],
-            searchMode: state.searchMode,
-            stopMode: state.stopMode,
-            perSourceLimit: state.perSourceLimit
-          });
+          write.call(Store, mod.id, 'researchDraft', state.__draftPayload());
         };
         if (immediate === true) run();
         else state.__draftTimer = setTimeout(function () { state.__draftTimer = null; run(); }, 250);
@@ -1173,15 +1232,16 @@
         if (!Store) return;
         var write = Store.setModuleParamSilent || Store.setModuleParam;
         if (typeof write !== 'function') return;
-        write.call(Store, mod.id, 'researchDraft', {
-          topic: String(state.topic || ''),
-          query: String(state.query || ''),
-          perSource: state.perSource || {},
-          sources: Array.isArray(state.sources) ? state.sources.slice() : ['google-scholar'],
-          searchMode: state.searchMode,
-          stopMode: state.stopMode,
-          perSourceLimit: state.perSourceLimit
-        });
+        // 【防覆盖 · 2026-11-29】卸载前 flush 只在"内存里确实有东西"时才写。
+        // 实测的坑：刷新时若 state 还没从模块参数恢复完（或用户只是切了个标签），
+        // 这次 flush 会拿空状态把已经存好的 draft 整个冲掉——表现就是
+        // "刷新后刚生成的检索式和结果全没了，明明之前存过"。
+        var hasContent = String(state.topic || '').trim()
+          || String(state.query || '').trim()
+          || state.plan || state.result
+          || (Array.isArray(state.expandCandidates) && state.expandCandidates.length);
+        if (!hasContent) return;
+        write.call(Store, mod.id, 'researchDraft', state.__draftPayload());
       };
       if (typeof root.addEventListener === 'function') {
         root.addEventListener('pagehide', state.__flushDraft);
@@ -1914,6 +1974,9 @@
         state.phase = '';
         state.startedAt = 0;
         state.plan = plan;
+        // 生成结果立刻落盘（immediate）：这时用户最可能去刷新看别的，
+        // 丢了就得再等几十秒重跑。
+        if (state.__saveDraft) state.__saveDraft(true);
         // 模型给的按源检索式直接落到各源输入框；通用检索式只在用户还没填时补上。
         if (plan && Array.isArray(plan.perSource)) {
           for (var i = 0; i < plan.perSource.length; i++) {
@@ -2201,6 +2264,8 @@
         state.startedAt = 0;
         state.result = result;
         state.model = modelLabel(result && result.config);
+        // 调研结果立刻落盘：这是一次几分钟的模型调用，丢了代价最大。
+        if (state.__saveDraft) state.__saveDraft(true);
         state.message = result && result.ok
           ? ('完成：' + ((result.notes || []).length) + ' 篇要点、' + ((result.gaps || []).length) + ' 条研究空白')
           : ('部分完成：' + ((result && result.error) || '模型返回异常'));
@@ -2318,6 +2383,8 @@
       if (result && result.status === 'needs_selection') {
         state.expandCandidates = result.candidates || [];
         state.expandMessage = result.message || '标题匹配到多篇文献，请确认一篇';
+        // 待选列表也要存：网络查了新引用，刷新后不该重查一遍
+        if (state.__saveDraft) state.__saveDraft(true);
         render();
         return;
       }
