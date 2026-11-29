@@ -1045,13 +1045,20 @@ async function handleLiterature(req, res, url) {
   try {
     const route = url.pathname;
     const ruleReviewRoute = route === '/api/literature/rule-review' || route.startsWith('/api/literature/rule-review/');
-    const protectedRequest = (req.method === 'POST' && !ruleReviewRoute && !['/api/literature/fields-assist', '/api/literature/prepare', '/api/literature/discussions'].includes(route)) || route === '/api/literature/cancel';
+    // 【远程操作检索浏览器 · 2026-11-29】browser-live 不参与"调研/导入"互斥：
+    // 它只是转发鼠标和截图，正是用户在"文献调研进行中"需要用它去过验证码的时候。
+    // 原来它在 POST 白名单外，于是整个面板被 auxiliary 锁拒掉
+    // （实测报"文献调研或清单导入正在处理"）。
+    const LIVE_ROUTES = ['/api/literature/browser-live'];
+    const auxiliaryExempt = ['/api/literature/fields-assist', '/api/literature/prepare',
+      '/api/literature/discussions', ...LIVE_ROUTES];
+    const protectedRequest = (req.method === 'POST' && !ruleReviewRoute && !auxiliaryExempt.includes(route)) || route === '/api/literature/cancel';
     const readLiteratureBody = async (request, limit) => {
       const content = await readBody(request, limit);
       if (protectedRequest && !release) literatureAuxiliary.assertIdle();
       return content;
     };
-    if ((req.method === 'POST' && !ruleReviewRoute && !['/api/literature/fields-assist', '/api/literature/prepare', '/api/literature/discussions'].includes(route))
+    if ((req.method === 'POST' && !ruleReviewRoute && !auxiliaryExempt.includes(route))
         || route === '/api/literature/cancel') {
       literatureAuxiliary.assertIdle();
     }
@@ -1423,7 +1430,12 @@ async function handleLiterature(req, res, url) {
       const op = String(data.op || '');
       if (op === 'targets') return sendJson(res, 200, await browserBridge.targets());
       if (op === 'attach') return sendJson(res, 200, await browserBridge.attach(Number(data.index) || 0));
-      if (op === 'shot') return sendJson(res, 200, await browserBridge.shot(Number(data.quality) || 70));
+      if (op === 'shot') {
+        // 限宽是为了帧率：1280 宽的单帧体积约为 1600 的一半，传输更快，
+        // 而滑块和按钮在这个分辨率下仍然看得清。
+        const width = Number(data.maxWidth) || 1280;
+        return sendJson(res, 200, await browserBridge.shot(Number(data.quality) || 60, width));
+      }
       if (op === 'act') {
         const action = String(data.action || '');
         const allowed = ['click', 'move', 'down', 'up', 'drag', 'type', 'key'];

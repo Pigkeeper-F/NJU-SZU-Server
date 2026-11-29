@@ -84,7 +84,18 @@
     var closed = false;
     var timer = null;
     var busy = false;
+    var failures = 0;
+    // 拖动/点击期间暂停取帧：截图和输入抢同一条 CDP 通道，实测会让滑块跟手变差。
+    // 声明必须在 grab() 之前——var 提升了但值是 undefined，拦不住。
+    var paused = false;
     var lastUrl = '';
+    // 【帧率优化 · 2026-11-29】目标 8fps；服务端 0.1s/帧，剩下的时间留给网络。
+    // 质量/尺寸对帧率影响很大：77KB 的 data URI 每帧都要走一次 JPEG 解码，
+    // 实测 1600 宽只能到 0.2fps。1280 宽 + q55 约 25-55KB，解压快得多；
+    // 滑块、按钮、验证码在这个分辨率下都清楚。
+    var FRAME_INTERVAL_MS = 110;
+    var shotQuality = 55;
+    var shotWidth = 1280;
     // 服务器上浏览器的实际尺寸（像素）→ 画布上显示尺寸的换算
     var scale = 1;
     var natural = { width: 1600, height: 900 };
@@ -108,26 +119,50 @@
     function grab() {
       if (closed) return Promise.resolve();
       if (busy) return Promise.resolve();
+      // 拖动/点击进行中不取帧：截图和输入抢同一条 CDP 通道，会让滑块跟手变差。
+      // 入口也要拦，不只在排程处拦。
+      if (paused) return Promise.resolve();
       busy = true;
-      return post({ op: 'shot', quality: 72 })
+      // 【帧率优化 · 2026-11-29】原来每帧后硬等 900ms，理论最高 1.1fps。
+      // 服务端实测截图只要 0.1s，瓶颈全在这个等待上。现在一帧取完立刻排下一帧，
+      // 由网络往返自然限速；连续失败才退避，避免把服务器打满。
+      var startedAt = Date.now();
+      return post({ op: 'shot', quality: shotQuality, maxWidth: shotWidth })
         .then(function (result) {
           if (closed) return;
+          // 先让浏览器把新帧解码好再换上去。直接改 canvas.src 会让旧画面先消失，
+          // 观感上就是"一闪一闪"；预解码后切换是原子的。
+          var next = new Image();
+          var dataUrl = 'data:image/jpeg;base64,' + result.image;
+          next.onload = function () {
+            if (closed) return;
+            canvas.src = dataUrl;
+            natural = { width: next.naturalWidth || natural.width, height: next.naturalHeight || natural.height };
+          };
+          next.src = dataUrl;
           overlay.hidden = true;
-          canvas.src = 'data:image/jpeg;base64,' + result.image;
           if (result.url && result.url !== lastUrl) {
             lastUrl = result.url;
             targetInfo.textContent = shorten(result.url);
           }
+          failures = 0;
           setStatus('');
         })
         .catch(function (error) {
+          failures += 1;
           overlay.hidden = false;
           overlay.textContent = '连不上检索浏览器：' + error.message;
-          setStatus('自动刷新已暂停，可点「刷新画面」重试', 'error');
+          setStatus(failures > 2 ? '自动刷新已暂停，可点「刷新画面」重试' : '画面刷新出错，正在重试…', 'error');
         })
         .then(function () {
           busy = false;
-          if (!closed) timer = setTimeout(grab, 900);
+          if (closed) return;
+          if (failures > 2) return;          // 连续失败就停，别刷屏
+          if (paused) return;                // 正在拖动/点击，让出通道
+          // 扣掉这一帧已用时间再排下一帧；失败时退避到 1s。
+          var elapsed = Date.now() - startedAt;
+          var wait = failures ? 1000 : Math.max(0, FRAME_INTERVAL_MS - elapsed);
+          timer = setTimeout(grab, wait);
         });
     }
 
@@ -161,6 +196,8 @@
       if (!point) return;
       event.preventDefault();
       dragging = true;
+      paused = true;
+      if (timer) { clearTimeout(timer); timer = null; }
       // 不用 setPointerCapture：它要求事件确实来自 pointer 设备，
       // 某些自动化/触控板场景会抛 "No active pointer with the given id"（实测）。
       // 拖动期间靠 document 上的 mouseup 收尾，够稳。
@@ -170,6 +207,8 @@
       if (!dragging) return;
       var point = toServer(event);
       if (!point) return;
+      // 拖动时只发 move，不取帧：截图会和用户输入抢同一条 CDP 通道，
+      // 实测拖动中频繁截图会让滑块跟手变差。
       act({ action: 'move', x: point.x, y: point.y });
     });
     // 在 document 上收 up：用户拖出画布范围再松手时也能正确结束
@@ -178,8 +217,10 @@
       dragging = false;
       var point = toServer(event);
       act({ action: 'up', x: point ? point.x : 0, y: point ? point.y : 0 });
+      paused = false;
       if (timer) clearTimeout(timer);
-      timer = setTimeout(grab, 300);
+      // 松手后稍等一下再取帧：验证结果通常几百毫秒内出来
+      timer = setTimeout(grab, 280);
     }
     document.addEventListener('mouseup', endDrag);
     dlg.addEventListener('close', function () {
@@ -190,7 +231,9 @@
       if (dragging) return;
       var point = toServer(event);
       if (!point) return;
+      paused = true;
       act({ action: 'click', x: point.x, y: point.y }).then(function () {
+        paused = false;
         if (timer) clearTimeout(timer);
         timer = setTimeout(grab, 250);
       });
@@ -211,15 +254,19 @@
       grab();
     });
 
-    // ---- 启动：先看有哪些标签页，认准验证页
+    // ---- 启动：先看有哪些标签页，认准验证页/检索页
+    // 【稳定性 · 2026-11-29】不要按 index attach：标签页顺序会变（实测从
+    // [newtab, cnki] 变成 [cnki, newtab]），记死的 index 会挂到错误页面。
+    // 这里挑"最像目标页"的那个，把 index 显式传过去；服务端也有同样的兜底逻辑。
     post({ op: 'targets' })
       .then(function (result) {
         var list = (result && result.targets) || [];
         if (!list.length) throw new Error('服务器上还没有打开的标签页');
-        var verify = list.find(function (item) {
-          return /verify|安全验证/i.test((item.url || '') + (item.title || ''));
-        });
-        var chosen = verify || list[0];
+        var isTarget = function (item) {
+          var text = ((item.url || '') + ' ' + (item.title || '')).toLowerCase();
+          return /verify|captcha|安全验证|kns\.cnki|wanfangdata|webofscience|scopus|scholar\.google/.test(text);
+        };
+        var chosen = list.find(isTarget) || list[0];
         return post({ op: 'attach', index: chosen.index });
       })
       .then(function (result) {

@@ -97,6 +97,8 @@ class Bridge:
         self.page = None
         self.contexts = None
         self._connected = False
+        self._cdp = None          # 复用的 CDP 会话（每帧新建要几百毫秒）
+        self._cdp_key = None
 
     def connect(self):
         # 【2026-11-29】守卫必须用"已连上"标志，不能看 self.page。
@@ -110,7 +112,9 @@ class Bridge:
         from playwright.sync_api import sync_playwright
         self._ctx = sync_playwright()
         self.playwright = self._ctx.__enter__()
-        self.browser = self.playwright.chromium.connect_over_cdp(CDP_URL, timeout=15000)
+        # 超时压到 8 秒：浏览器被上一个操作卡住时，宁可快速失败让前端重试，
+        # 也不要让整条请求挂 30 秒（实测挂住后所有后续请求都排队）。
+        self.browser = self.playwright.chromium.connect_over_cdp(CDP_URL, timeout=8000)
         contexts = self.browser.contexts
         if not contexts:
             raise RuntimeError("浏览器没有可用的上下文")
@@ -147,17 +151,38 @@ class Bridge:
         pages = self.pages()
         if not pages:
             raise RuntimeError("没有可操作的标签页")
-        # 优先挑正在等人工处理的验证页
+
+        def usable(pg):
+            """chrome:// 之类内部页面拍不了截图（CDP 会卡住不返回），必须排除。
+            实测：attach 到 chrome://new-tab-page/ 后 shot 永远超时。"""
+            url = (pg.url or "").lower()
+            return url.startswith("http://") or url.startswith("https://")
+
+        candidates = [pg for pg in pages if usable(pg)] or pages
         picked = None
+        # 【稳定性 · 2026-11-29】优先按 URL 特征挑，不要依赖 index。
+        # 标签页顺序会随用户或站点行为变化（实测从 [newtab, cnki] 变成 [cnki, newtab]），
+        # 前端记住的 index 会 attach 到错误页面，表现为"截图大小忽大忽小、时好时坏"。
         if isinstance(index, int) and 0 <= index < len(pages):
             picked = pages[index]
-        else:
-            for pg in pages:
-                if "verify" in (pg.url or "") or "安全验证" in (pg.title() or ""):
+            if not usable(picked):
+                picked = None          # 明确拒绝内部页，走下面的特征匹配
+        if picked is None:
+            # 先找等待人工处理的验证页，其次是任何检索站点页面
+            for pg in candidates:
+                url = (pg.url or "")
+                if "verify" in url or "captcha" in url:
                     picked = pg
                     break
             if picked is None:
-                picked = pages[0]
+                for pg in candidates:
+                    url = (pg.url or "").lower()
+                    if any(host in url for host in ("kns.cnki.net", "wanfangdata", "webofscience",
+                                                    "scopus.com", "scholar.google")):
+                        picked = pg
+                        break
+            if picked is None:
+                picked = candidates[0]
         self.page = picked
         return picked
 
@@ -168,23 +193,72 @@ class Bridge:
         out = []
         for i, pg in enumerate(self.pages()):
             try:
-                out.append({"index": i, "url": (pg.url or "")[:200], "title": (pg.title() or "")[:100]})
+                url = pg.url or ""
+                # 只列能截图、能操作的页面；chrome:// 之类对用户没意义
+                if not (url.startswith("http://") or url.startswith("https://")):
+                    continue
+                out.append({"index": i, "url": url[:200], "title": (pg.title() or "")[:100]})
             except Exception:
-                out.append({"index": i, "url": "", "title": ""})
+                continue
+        if not out:
+            raise RuntimeError("没有可操作的网页标签。请先打开要处理的检索页面。")
         return {"targets": out}
 
     def op_attach(self, req):
         self.page = None
+        self._cdp = None          # 换页了，旧会话绑的是旧页面
+        self._cdp_key = None
         pg = self.ensure_page(req.get("index"))
         return {"attached": True, "url": (pg.url or "")[:200], "title": (pg.title() or "")[:100]}
 
     def op_shot(self, req):
         pg = self.ensure_page()
-        quality = int(req.get("quality") or 70)
+        quality = int(req.get("quality") or 60)
         quality = max(30, min(quality, 90))
-        raw = pg.screenshot(type="jpeg", quality=quality, timeout=20000)
-        return {"image": base64.b64encode(raw).decode("ascii"),
-                "bytes": len(raw), "url": (pg.url or "")[:300]}
+        max_width = int(req.get("maxWidth") or 1280)
+        max_width = max(480, min(max_width, 1920))
+
+        # 【帧率优化 · 2026-11-29】不要用 pg.screenshot()：它内部会等字体加载、
+        # 等渲染稳定，实测在知网这种重页面上直接 30 秒超时。原生 CDP 只做一次
+        # 编码，实测 0.10s/帧（同页面同质量）。这是这个面板从 ~1fps 变流畅的关键。
+        data = ""
+        try:
+            cdp = self._cdp_of(pg)
+            # 注意：Page.captureScreenshot 的 maxWidth/maxHeight 只对一部分
+            # 渲染路径生效（实测 1600 宽的页面仍返回 1600 宽）。所以尺寸在下面
+            # 自己缩，不指望这个参数。
+            result = cdp.send("Page.captureScreenshot", {"format": "jpeg", "quality": quality})
+            data = result.get("data") or ""
+        except Exception:
+            self._cdp = None
+            raw = pg.screenshot(type="jpeg", quality=quality, timeout=15000)
+            data = base64.b64encode(raw).decode("ascii")
+
+        # 缩小 + 重编码：单帧体积直接决定前端的解码开销。
+        # 1600×857 的 59KB 帧在网页里每帧都要解一次 JPEG，实测只能跑到 0.2fps；
+        # 1280 宽后降到 ~30KB，解码快一倍以上。验证码和按钮仍然清楚。
+        if data and max_width < 1500:
+            try:
+                from PIL import Image
+                raw = base64.b64decode(data)
+                image = Image.open(io.BytesIO(raw))
+                if image.width > max_width:
+                    ratio = max_width / float(image.width)
+                    image = image.resize((max_width, int(image.height * ratio)), Image.BILINEAR)
+                buffer = io.BytesIO()
+                image.convert("RGB").save(buffer, format="JPEG", quality=quality, optimize=False)
+                data = base64.b64encode(buffer.getvalue()).decode("ascii")
+            except Exception:
+                pass    # 缩失败就用原图，别让整帧丢掉
+        return {"image": data, "bytes": len(data) * 3 // 4, "url": (pg.url or "")[:300]}
+
+    def _cdp_of(self, pg):
+        """复用 CDP 会话：每帧新建会话本身也要几百毫秒。"""
+        key = id(pg)
+        if self._cdp_key != key or self._cdp is None:
+            self._cdp = self.contexts[0].new_cdp_session(pg)
+            self._cdp_key = key
+        return self._cdp
 
     def op_move(self, req):
         pg = self.ensure_page()
@@ -262,6 +336,32 @@ class Bridge:
         return handler(req)
 
 
+def _emit(stream, payload):
+    """把一行 JSON 写出去，绕过所有文本层缓冲问题。
+
+    【帧率优化 · 2026-11-29】原来用 out.write()+flush()，高频写 76KB 的帧时
+    Python 会抛 "BlockingIOError: write could not complete without blocking"
+    —— 因为 sys.stdout 在管道上是非阻塞的。直接写 buffer 并循环直到写完，
+    这个错误就不会再出现。
+    """
+    data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+    buf = getattr(stream, "buffer", None)
+    if buf is None:
+        stream.write(data.decode("utf-8"))
+        stream.flush()
+        return
+    view = memoryview(data)
+    while view:
+        try:
+            written = buf.write(view)
+            if written is None:
+                written = len(view)
+            view = view[written:]
+        except BlockingIOError:
+            time.sleep(0.01)
+    buf.flush()
+
+
 def main():
     bridge = Bridge()
     out = sys.stdout
@@ -272,20 +372,18 @@ def main():
         try:
             req = json.loads(line)
         except ValueError:
-            out.write(json.dumps({"ok": False, "error": "请求不是合法 JSON"}) + "\n")
-            out.flush()
+            _emit(out, {"ok": False, "error": "请求不是合法 JSON"})
             continue
         if req.get("op") == "close":
-            out.write(json.dumps({"ok": True, "closed": True}) + "\n")
-            out.flush()
+            _emit(out, {"ok": True, "closed": True})
+            bridge.shutdown()
             return 0
         try:
             result = bridge.dispatch(req)
             payload = {"ok": True, **(result or {})}
         except Exception as error:  # 不暴露页面内容与凭据，只回错误类型与摘要
             payload = {"ok": False, "error": f"{type(error).__name__}: {str(error)[:300]}"}
-        out.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        out.flush()
+        _emit(out, payload)
     bridge.shutdown()
     return 0
 

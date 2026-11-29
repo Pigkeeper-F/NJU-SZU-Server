@@ -74,6 +74,9 @@ class BrowserBridge {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true
     });
+    // 注意：不要动 child.stdout._readableState.highWaterMark。实测那会让 Node
+    // 的流进入半阻塞状态，整个进程安静挂死（curl 也拿不到响应）。
+    // 管道容量问题交给 Python 侧 _emit() 的重试逻辑解决即可。
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk) => this.onData(chunk));
     child.stderr.setEncoding('utf8');
@@ -82,10 +85,14 @@ class BrowserBridge {
       const text = String(chunk).trim();
       if (text) console.warn('[browser-bridge]', text.slice(0, 200));
     });
-    child.on('exit', (code) => {
+    child.on('exit', (code, signal) => {
       this.child = null;
       const waiting = this.pending.splice(0);
-      for (const item of waiting) item.reject(new Error(`浏览器桥已退出（code=${code}）`));
+      for (const item of waiting) {
+        item.reject(new Error(signal
+          ? `浏览器桥被信号 ${signal} 终止（多半是上一帧超时被杀）`
+          : `浏览器桥已退出（code=${code}）`));
+      }
     });
     child.on('error', (error) => {
       this.child = null;
@@ -114,10 +121,15 @@ class BrowserBridge {
       this.buffer = this.buffer.slice(index + 1);
       if (!line) continue;
       const item = this.pending.shift();
-      if (!item) continue;
+      if (!item) {
+        // 没有等待者却收到响应：说明有响应被重复消费或次序错乱。
+        // 记下来但不抛错（否则会打断后续帧）。
+        console.warn('[browser-bridge] 收到无主的响应，已丢弃，长度=' + line.length);
+        continue;
+      }
       let parsed;
-      try { parsed = JSON.parse(line); } catch (_) {
-        item.reject(new Error('浏览器桥返回了无法解析的内容'));
+      try { parsed = JSON.parse(line); } catch (error) {
+        item.reject(new Error('浏览器桥返回了无法解析的内容：' + error.message));
         continue;
       }
       if (parsed && parsed.ok === true) item.resolve(parsed);
@@ -125,35 +137,71 @@ class BrowserBridge {
     }
   }
 
-  send(payload, timeoutMs = 30000) {
+  send(payload, timeoutMs = 12000) {
     const child = this.ensure();
     const id = ++this.seq;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         const at = this.pending.findIndex((x) => x.id === id);
         if (at >= 0) this.pending.splice(at, 1);
+        // 【稳定性 · 2026-11-29】超时只丢弃这一个请求，不杀进程。
+        // 杀进程要重新连 CDP（400ms+），而高频取帧时偶发慢一帧是正常的。
+        // 只有连续多次超时（说明真的卡死）才由 onStuck 决定重建。
+        this.consecutiveTimeouts = (this.consecutiveTimeouts || 0) + 1;
+        if (this.consecutiveTimeouts >= 4) {
+          // 连续四次都超时才认定卡死：重建进程比继续排队划算。
+          this.consecutiveTimeouts = 0;
+          this.killChild();
+        }
         reject(new Error('浏览器操作超时'));
       }, timeoutMs);
       if (timer.unref) timer.unref();
       this.pending.push({
         id,
-        resolve: (value) => { clearTimeout(timer); resolve(value); },
+        resolve: (value) => { clearTimeout(timer); this.consecutiveTimeouts = 0; resolve(value); },
         reject: (error) => { clearTimeout(timer); reject(error); }
       });
-      child.stdin.write(JSON.stringify({ id, ...payload }) + '\n');
+      // 【稳定性 · 2026-11-29】用回调形式写，不要把 write 的返回值当"成功"。
+      // 管道满时 write 返回 false 并缓存后续数据，这本身没问题；但如果在 'drain'
+      // 之前同步抛错就会让整个 Node 进程安静挂死（实测 curl 拿不到任何响应）。
+      try {
+        child.stdin.write(JSON.stringify({ id, ...payload }) + '\n', (error) => {
+          if (!error) return;
+          const at = this.pending.findIndex((x) => x.id === id);
+          if (at >= 0) this.pending.splice(at, 1);
+          clearTimeout(timer);
+          reject(error);
+        });
+      } catch (error) {
+        const at = this.pending.findIndex((x) => x.id === id);
+        if (at >= 0) this.pending.splice(at, 1);
+        clearTimeout(timer);
+        this.killChild();
+        reject(error);
+      }
     });
   }
 
-  async targets() { return this.send({ op: 'targets' }, 20000).catch((e) => { throw friendly(e); }); }
-  async attach(index) { return this.send({ op: 'attach', index }, 20000).catch((e) => { throw friendly(e); }); }
-  async shot(quality = 70) {
-    const result = await this.send({ op: 'shot', quality }, 25000).catch((e) => { throw friendly(e); });
+  killChild() {
+    const child = this.child;
+    this.child = null;
+    this._cdpDirty = true;
+    if (!child) return;
+    try { child.kill('SIGKILL'); } catch (_) { /* 忽略 */ }
+  }
+
+  async targets() { return this.send({ op: 'targets' }, 12000).catch((e) => { throw friendly(e); }); }
+  async attach(index) { return this.send({ op: 'attach', index }, 12000).catch((e) => { throw friendly(e); }); }
+  async shot(quality = 60, maxWidth = 1280) {
+    // 5 秒够拍三四十帧了；再久说明浏览器真的卡住，快速失败让前端重试，
+    // 不要占着队列把后面所有帧都堵死（实测 25 秒超时会让面板彻底卡住）。
+    const result = await this.send({ op: 'shot', quality, maxWidth }, 5000).catch((e) => { throw friendly(e); });
     if (typeof result.image !== 'string' || result.image.length * 0.75 > MAX_SHOT_BYTES) {
       throw new Error('截图过大，已拒绝');
     }
     return result;
   }
-  async act(payload, timeoutMs = 20000) {
+  async act(payload, timeoutMs = 8000) {
     return this.send(payload, timeoutMs).catch((e) => { throw friendly(e); });
   }
   async close() {
