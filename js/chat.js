@@ -1568,26 +1568,38 @@
       var openBtn = el('button', 'quiet-button research-open-pending',
         '打开待处理页面（' + state.pendingLogin.labels.join('、') + '）');
       openBtn.type = 'button';
-      openBtn.title = state.pendingLogin.needsVerification
-        ? '在面板里直接拖动滑块完成验证，然后回来点「检索」继续'
-        : '在面板里登录机构账号，然后回来点「检索」继续';
+      // 【本机就用真浏览器 · 2026-11-29 主人要求】本机模式下不要远程面板：
+      // 直接把本机 Chrome 调到前台，就像以前那样操作，不弹网页里那个嵌画面板。
+      // 只有服务器（headless、没有窗口可看）才需要远程操作面板。
+      var needRemotePanel = runtimeMode === 'server';
+      openBtn.title = needRemotePanel
+        ? (state.pendingLogin.needsVerification
+          ? '在面板里直接拖动滑块完成验证，然后回来点「检索」继续'
+          : '在面板里登录机构账号，然后回来点「检索」继续')
+        : '在本机浏览器里完成验证/登录，然后回来点「检索」继续';
       openBtn.addEventListener('click', function () {
         openBtn.disabled = true;
         openBtn.textContent = '正在打开…';
         researchPost('/api/literature/browser', { id: state.pendingLogin.jobId })
           .then(function () {
-            // 先把服务器上的那个标签页调到前台，再打开内嵌面板
-            var live = root.BrowserLive;
-            if (live && typeof live.open === 'function') {
-              live.open({
-                title: '远程操作检索浏览器 · ' + state.pendingLogin.labels.join('、'),
-                hint: state.pendingLogin.needsVerification
-                  ? '在下面的画面里直接拖动滑块完成验证；通过后关掉本窗口，回来点「检索」继续。'
-                  : '在下面的画面里登录机构账号；登录完成后关掉本窗口，回来点「检索」继续。'
-              });
-              state.message = '已在远程面板中打开「' + state.pendingLogin.labels.join('、') + '」，处理完回来点「检索」继续';
+            if (needRemotePanel) {
+              // 服务器：headless 浏览器没有窗口，只能把画面搬进网页
+              var live = root.BrowserLive;
+              if (live && typeof live.open === 'function') {
+                live.open({
+                  title: '远程操作检索浏览器 · ' + state.pendingLogin.labels.join('、'),
+                  hint: state.pendingLogin.needsVerification
+                    ? '在下面的画面里直接拖动滑块完成验证；通过后关掉本窗口，回来点「检索」继续。'
+                    : '在下面的画面里登录机构账号；登录完成后关掉本窗口，回来点「检索」继续。'
+                });
+                state.message = '已在远程面板中打开「' + state.pendingLogin.labels.join('、') + '」，处理完回来点「检索」继续';
+              } else {
+                state.message = '已打开「' + state.pendingLogin.labels.join('、') + '」，完成验证后回来点「检索」继续';
+              }
             } else {
-              state.message = '已打开「' + state.pendingLogin.labels.join('、') + '」，完成验证后回来点「检索」继续';
+              // 本机：服务端已经把 Chrome 调到前台了，什么都不用再打开
+              state.message = '已在本机浏览器打开「' + state.pendingLogin.labels.join('、')
+                + '」，完成验证/登录后回来点「检索」继续';
             }
           })
           .catch(function (error) {

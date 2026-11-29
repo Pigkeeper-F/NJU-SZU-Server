@@ -41,12 +41,19 @@ def _chromium_executable() -> str:
 
 
 def headless_requested() -> bool:
-    """Headless is the default (no popup windows); set LITERATURE_HEADLESS=0 for
-    a visible window — needed when a human must complete login or a slider."""
+    """是否用无窗口模式。
+
+    【2026-11-29 主人要求改回】默认**本机可见窗口**：本机检索就是要"打开 Chrome
+    然后自行检索"，用户能看见、能过滑块、能登录。原来默认 headless，导致本机点
+    「打开待处理页面」什么窗口都不出现（主人实测）。
+
+    服务器上用 LITERATURE_HEADLESS=1 显式开启——那台机器没有桌面，
+    headless 才是它该有的形态。
+    """
     raw = (os.environ.get("LITERATURE_HEADLESS") or "").strip().lower()
-    if raw in ("0", "false", "no", "off", "visible"):
-        return False
-    return True
+    if raw in ("1", "true", "yes", "on", "headless"):
+        return True
+    return False
 
 
 def proxy_requested() -> str:
