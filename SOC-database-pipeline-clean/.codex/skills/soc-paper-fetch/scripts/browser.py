@@ -64,8 +64,42 @@ def proxy_requested() -> str:
     ``http://host:port`` / ``socks5://host:port`` URL so Chromium can go out
     through it. Empty means direct connection, which is the historical
     behaviour and still correct on a machine that can reach everything.
+
+    【2026-11-30】本机用户开了 Clash 之类代理时，Chromium **不会自动继承系统
+    代理**（我们是用命令行直接起的浏览器，不走 shell 的代理设置）。结果是：
+    curl 能上 Google，抓取却连不上。所以没有显式 LITERATURE_PROXY 时，
+    自动读系统代理（Windows 注册表 → 常见本地端口）。
     """
-    return (os.environ.get("LITERATURE_PROXY") or "").strip()
+    explicit = (os.environ.get("LITERATURE_PROXY") or "").strip()
+    if explicit:
+        return explicit
+
+    if os.name == "nt":
+        try:
+            import winreg
+            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                 r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+            try:
+                enabled, _ = winreg.QueryValueEx(key, "ProxyEnable")
+                if enabled:
+                    server, _ = winreg.QueryValueEx(key, "ProxyServer")
+                    for piece in str(server or "").split(";"):
+                        candidate = piece.split("=", 1)[-1].strip()
+                        if candidate:
+                            return candidate if "://" in candidate else "http://" + candidate
+            finally:
+                winreg.CloseKey(key)
+        except Exception:
+            pass
+
+    import socket
+    for port in (7890, 7891, 7897, 10809, 10808, 1080, 20171):
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.4):
+                return f"http://127.0.0.1:{port}"
+        except OSError:
+            continue
+    return ""
 
 
 def launch() -> dict:
