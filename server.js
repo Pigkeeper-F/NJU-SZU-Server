@@ -1140,16 +1140,12 @@ async function handleLiterature(req, res, url) {
       return sendJson(res, 202, await codex.run(data.sessionId, prepared.messages, prepared.instructions, false, extractionModel, 'literature-mining', null, null, null, { kind: 'literature-prepare' }));
     }
     if (req.method === 'POST' && route === '/api/literature/search') {
-      // 【运行模式 · 2026-11-29】服务器部署时直接拒绝浏览器检索，而不是跑到一半失败。
-      // 那台机器是 headless（看不到验证码）、境内机房（Google Scholar 不可达），
-      // 检索注定失败，只是让用户白等。主人要求：要检索就在本机跑。
-      // 这里做服务端兜底，前端被绕过也拦得住。
-      if (PUBLIC_HOSTS.length > 0) {
-        throw Object.assign(new Error(
-          '浏览器检索需要在你自己的电脑上运行：服务器上无法完成验证码，也访问不了 Google Scholar。'
-          + '请在本机启动工作台（http://localhost:8123/）检索，或用「导入清单」把检索结果带进来。'
-        ), { status: 409, code: 'RETRIEVAL_LOCAL_ONLY' });
-      }
+      // 【服务器也检索 · 2026-11-29 主人改口】原本在服务器部署时直接拒绝检索，
+      // 理由是 headless 看不到验证码、Scholar 够不着。但主人要"给老师看到"，
+      // 老师不会在本机起服务，所以服务器必须能跑。
+      // 现在放行；需要人工验证时靠远程操作面板（/api/literature/browser-live）
+      // 在网页里过滑块。Scholar 仍会被可达性探测跳过（境内不可达是死路），
+      // 那条逻辑在 literature_reachability，与本开关无关。
       const data = JSON.parse(await readLiteratureBody(req, MAX_BODY_BYTES));
       // Validate legacy malformed requests first, but every new search must now
       // use a server-persisted, explicitly confirmed review and its exact stage.

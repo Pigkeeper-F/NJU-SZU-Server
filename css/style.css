@@ -1608,16 +1608,16 @@ body.literature-reading-view #module-space .spec-label { flex-basis: 5em; }
 .blive-status { margin: 8px 16px 14px; font-size: 12px; line-height: 1.5; color: var(--muted); }
 .blive-status[data-tone="error"] { color: var(--danger); }
 
-/* 【运行模式 · 2026-11-29】服务器部署时提示"检索请在本机跑"。
-   用中性提示色，不是报错色——这不是出故障，是这台机器本来就不该干这活。 */
+/* 【服务器也检索 · 2026-11-29】服务器上说明"遇到验证码怎么办"。
+   现在是操作提示（可检索），用中性信息色，不是警告色。 */
 .research-runtime-note {
   flex: 1 1 100%;
   margin-top: 6px;
   padding: 8px 10px;
   font-size: 12px;
   line-height: 1.6;
-  color: #73581e;
-  background: #fdf8e8;
-  border: 1px solid #efe0b8;
+  color: #1f4b6b;
+  background: #f0f7fc;
+  border: 1px solid #cfe3f2;
   border-radius: 6px;
 }

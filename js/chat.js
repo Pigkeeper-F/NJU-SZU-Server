@@ -1538,29 +1538,26 @@
     runBtn.type = 'button';
     // 【修复 · 2026-11-26】来源清单没拿到时禁用检索：否则点了只会拿默认的
     // Google Scholar 去查，用户以为平台不支持其他库（实测的误解就是这样来的）。
-    runBtn.disabled = state.busy === true || pendingNote || runtimeMode === 'server';
+    runBtn.disabled = state.busy === true || pendingNote;
     if (pendingNote) runBtn.title = '来源清单还没读取到，暂时不能检索';
-    // 【运行模式 · 2026-11-29】服务器部署时不在那边跑浏览器检索：那台机器是 headless、
-    // 看不到验证码，Google Scholar 也够不着（境内不可达）。主人明确要求"要检索就在
-    // 本地跑"，所以这里只给出口，不假装能跑。
-    if (runtimeMode === 'server') runBtn.title = '浏览器检索需要在你自己的电脑上运行（服务器上无法过验证码）';
+    // 【服务器也检索 · 2026-11-29 主人改口】服务器上也要能检索（老师不会在本机起服务）。
+    // 需要过验证码时，用「打开待处理页面」的远程面板在网页里操作。
+    // Google Scholar 在境内机房不可达，会被可达性探测跳过——那是网络事实，不是开关。
+    if (runtimeMode === 'server') {
+      runBtn.title = '在服务器上检索；遇到验证码/登录时会提示你用远程面板处理';
+    }
     runBtn.addEventListener('click', function () {
-      if (runtimeMode === 'server') {
-        state.message = '浏览器检索请在你自己的电脑上运行：把本页在 http://localhost:8123/ 打开，或使用导出的检索式在本机检索后导入清单';
-        render();
-        return;
-      }
       state.topic = topicInput.value.trim();
       state.query = queryInput.value.trim();
       runResearch(mod);
       render();
     });
     actions.appendChild(runBtn);
-    // 服务器模式下把"为什么不能点"直接写在按钮旁边，而不是只藏在 title 里
+    // 服务器上说明一次"遇到验证怎么办"，避免转到一半不知道要做什么
     if (runtimeMode === 'server') {
       actions.appendChild(el('span', 'research-runtime-note',
-        '浏览器检索需在你自己的电脑上运行（服务器看不到验证码，也访问不了 Google Scholar）。'
-        + '本机启动后打开 http://localhost:8123/ 即可正常检索，或用「导入清单」把本机检索结果带进来。'));
+        '服务器上可检索：遇到验证码或机构登录时，点「打开待处理页面」会在网页内显示浏览器画面，'
+        + '你直接在上面拖滑块/登录即可。Google Scholar 在境内机房无法访问，会自动跳过。'));
     }
     // 【待处理来源 · 2026-11-28】有来源要求人工登录/过验证码时，直接给一个按钮打开
     // 那个页面。原来只写一句「可到文献挖掘面板继续」，但用户就在九步面板里，
@@ -1820,23 +1817,6 @@
         sum.appendChild(riskBox);
       }
       box.appendChild(sum);
-    }
-    // 【运行模式 · 2026-11-29】服务器部署时，浏览器检索跑不了（headless 看不到验证码、
-    // 境内够不着 Google Scholar）。这里在渲染末尾补一条说明 + 禁用检索按钮。
-    // 不在 loadRuntimeMode 回调里重画面板：render → buildResearchPanel → loadRuntimeMode
-    // → done → render 是同步环，实测把页面转崩。
-    if (runtimeMode === 'server') {
-      var actionsBox = box.querySelector('.research-actions');
-      var primary = actionsBox && actionsBox.querySelector('.status-btn-primary');
-      if (primary && primary.textContent.trim() === '检索') {
-        primary.disabled = true;
-        primary.title = '浏览器检索需要在你自己的电脑上运行（服务器上无法过验证码）';
-      }
-      if (actionsBox && !actionsBox.querySelector('.research-runtime-note')) {
-        actionsBox.appendChild(el('span', 'research-runtime-note',
-          '浏览器检索需在你自己的电脑上运行（服务器看不到验证码，也访问不了 Google Scholar）。'
-          + '本机启动后打开 http://localhost:8123/ 即可正常检索，或用「导入清单」把本机检索结果带进来。'));
-      }
     }
     return box;
   }
