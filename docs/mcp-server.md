@@ -7,6 +7,43 @@
 **零依赖**、**stdio 传输**、**只转发工作台已有的 HTTP 接口**（不在 MCP 里重写业务逻辑，
 网页上一改 agent 看到的行为也跟着变）。
 
+## 零、其他人接入（照这个抄就行）
+
+代码已在 **`main` 分支**（2026-11-30 快进合并，`6f05c3b` 起）。
+
+```bash
+# 1. 克隆（默认分支就是 main，不用指定 -b）
+git clone https://github.com/Pigkeeper-F/NJU-SZU-Server.git
+cd NJU-SZU-Server
+
+# 2. 起工作台（另开一个终端，保持运行）
+npm start                       # → http://127.0.0.1:8123
+# 不需要 npm install：项目零依赖（MCP 也零依赖）
+```
+
+```bash
+# 3. 自测一下 MCP 能不能跑（可选）
+printf '%s\n' \
+'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}' \
+'{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+| node tools/mcp-server.js
+# 应输出 protocolVersion 2025-06-18 + 16 个工具
+```
+
+然后配客户端，`args` 填**绝对的克隆路径**（客户端工作目录不确定，相对路径会失效）。
+
+> **两个容易踩的点**
+> 1. **只配 MCP 不起服务 → 所有工具报"连不上工作台"**。MCP 不存数据，必须 `npm start`。
+> 2. **`args` 用绝对路径**。写成 `tools/mcp-server.js` 时，客户端不在仓库目录就找不到文件。
+
+### 只读 / 需登录两种用法
+
+| 想要 | 做法 |
+|---|---|
+| 看状态、文献来源、作业、更新日志 | 上面这套即可（不填 token） |
+| 提交审核、写批注、做裁决 | 加 `WORKBENCH_TOKEN`（见第二节） |
+| 不装本地环境 | `WORKBENCH_URL` 指向线上 `http://114.212.75.219:18700` |
+
 ## 一、先启动工作台
 
 MCP 只是外壳，数据都在工作台服务里：
