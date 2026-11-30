@@ -745,9 +745,15 @@
     stopResearchTimer();
     researchTimer = setInterval(function () {
       var node = document.getElementById('research-status-text-' + mod.id);
+      // 【进度就地显示 · 2026-11-30】候选区按钮旁的内联进度也要跟着走秒，
+      // 否则用户盯着"抽取中…"不知道到底还活着没有。
+      var inline = document.getElementById('research-screen-progress-' + mod.id);
       var st = uiOf(mod.id).research;
-      if (!node || !st) { stopResearchTimer(); return; }
-      node.textContent = researchStatusText(st);
+      if (!node && !inline) { stopResearchTimer(); return; }
+      if (!st) { stopResearchTimer(); return; }
+      var text = researchStatusText(st);
+      if (node) node.textContent = text;
+      if (inline) inline.textContent = text;
     }, 1000);
   }
 
@@ -1768,6 +1774,18 @@
         render();
       });
       screenActions.appendChild(screenBtn);
+      // 【进度就地显示 · 2026-11-30】状态条在面板最上面，而按钮在候选列表底部——
+      // 点完滚在这里的人完全看不到"抽取中…"，观感就是"点了什么都没发生"。
+      // 所以在按钮旁边也放一份实时进度（秒数每秒刷新）。
+      if (state.screeningBusy) {
+        var inlineId = 'research-screen-progress-' + mod.id;
+        var inline = el('span', 'research-inline-progress', researchStatusText(state));
+        inline.id = inlineId;
+        screenActions.appendChild(inline);
+      } else if (state.message) {
+        // 完成/失败后把结果也留在按钮旁边，不用往上翻。
+        screenActions.appendChild(el('span', 'research-inline-progress', state.message));
+      }
       list.appendChild(screenActions);
       box.appendChild(list);
     }
@@ -2244,6 +2262,13 @@
     if (!state || state.screeningBusy || !state.jobId) return;
     var all = (state.candidates || []).map(function (c) { return c.id; });
     var keep = state.keep || all;
+    if (!keep.length) {
+      // 【防静默空结果 · 2026-11-30】没勾任何一篇时不要往下跑：
+      // 服务端会产出空 notes，界面上什么都不显示，用户以为"没实现"。
+      state.message = '初筛至少要保留一篇文献，否则没有可抽取的内容';
+      render();
+      return;
+    }
     var excluded = all.filter(function (id) { return keep.indexOf(id) < 0; })
       .map(function (id) { return { id: id, reason: '初筛未勾选' }; });
     state.screeningBusy = true;
@@ -2266,9 +2291,24 @@
         state.model = modelLabel(result && result.config);
         // 调研结果立刻落盘：这是一次几分钟的模型调用，丢了代价最大。
         if (state.__saveDraft) state.__saveDraft(true);
-        state.message = result && result.ok
-          ? ('完成：' + ((result.notes || []).length) + ' 篇要点、' + ((result.gaps || []).length) + ' 条研究空白')
-          : ('部分完成：' + ((result && result.error) || '模型返回异常'));
+        // 【部分成功要如实说 · 2026-11-30】服务端的 ok 只看"综合归纳"这一步，
+        // 而要点抽取（notes）常常已经成功了。原来一律显示
+        // 「部分完成：本机 Codex 尚未登录」——用户看到"失败"，可下面明明有 3 条要点，
+        // 观感就是"点了没反应/坏了"。这里按实际产出分三档说清楚。
+        var noteCount = (result && result.notes || []).length;
+        var gapCount = (result && result.gaps || []).length;
+        var riskCount = (result && result.risks || []).length;
+        var yieldText = noteCount + ' 篇要点、' + gapCount + ' 条研究空白'
+          + (riskCount ? '、' + riskCount + ' 条风险' : '');
+        if (noteCount > 0) {
+          state.message = '完成：' + yieldText
+            + (result && result.ok ? '' : '（综合归纳没跑完：' + ((result && result.error) || '模型返回异常')
+              + '；要点本身已经生成，可直接用）');
+        } else if (result && result.ok) {
+          state.message = '完成：' + yieldText;
+        } else {
+          state.message = '没抽到要点：' + ((result && result.error) || '模型返回异常');
+        }
         var Store = getStore();
         if (Store && Store.appendMessage) {
           Store.appendMessage(mod.id, '文献调研产物：' + state.message + '。产物在检索作业 ' + String(state.jobId).slice(0, 8) + ' 的 research/ 目录下。', 'system');

@@ -1635,3 +1635,13 @@ body.literature-reading-view #module-space .spec-label { flex-basis: 5em; }
 }
 .research-export-btn:hover { border-color: var(--accent-line); }
 .research-export-hint { font-size: 11.5px; color: var(--muted); }
+
+/* 【进度就地显示 · 2026-11-30】候选区按钮旁的内联进度。
+   状态条在面板顶部，用户在底部点按钮时看不到——这是"点了没反应"的主要观感来源。 */
+.research-inline-progress {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+  align-self: center;
+  word-break: break-word;
+}

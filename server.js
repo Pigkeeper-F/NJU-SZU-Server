@@ -1266,6 +1266,14 @@ async function handleLiterature(req, res, url) {
       const exclude = (Array.isArray(data.exclude) ? data.exclude : [])
         .map((item) => ({ id: String((item && item.id) || ''), reason: String((item && item.reason) || '') }))
         .filter((item) => item.id).slice(0, 200);
+      // 【防静默空结果 · 2026-11-30】一个都没保留时直接拒绝，不要跑一趟模型拿到空结果
+      // 再回来——用户看到的只是"点了没反应"。实测：前端传的 id 和服务端记录对不上时
+      // 会全部落进 excluded，screened_count=0，然后产出空 notes，界面上什么都不显示。
+      if (!keep.length) {
+        throw Object.assign(new Error(
+          '初筛没有保留任何文献：请至少勾选一篇，或确认这些候选是否属于当前检索任务。'
+        ), { status: 400, code: 'SCREENING_EMPTY_KEEP' });
+      }
       const dir = path.join(job.dir, 'research');
       try {
         fs.mkdirSync(dir, { recursive: true });
