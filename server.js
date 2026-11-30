@@ -892,7 +892,11 @@ async function handleCollab(req, res, url) {
 
     if (req.method === 'GET' && route === 'changes') {
       const session = await requireSession();
-      const projectId = projectOf(session, url.searchParams.get('project'));
+      // 导师的增量要覆盖所有学生分仓；学生只看自己那格
+      const requested = url.searchParams.get('project');
+      const projectId = session.role === 'teacher' && !requested
+        ? '*'
+        : projectOf(session, requested);
       return sendJson(res, 200, await store.changesSince(projectId, {
         since: url.searchParams.get('since'),
         role: session.role,
@@ -904,7 +908,11 @@ async function handleCollab(req, res, url) {
     if (req.method === 'GET' && submissionMatch) {
       const session = await requireSession();
       const projectId = projectOf(session, url.searchParams.get('project'));
-      return sendJson(res, 200, await store.getSubmission(projectId, submissionMatch[1], { withSnapshot: true }));
+      // 导师要能打开任意学生分仓里的提交（分仓后记录不在 'teacher' 下）
+      return sendJson(res, 200, await store.getSubmission(projectId, submissionMatch[1], {
+        withSnapshot: true,
+        crossProject: session.role === 'teacher'
+      }));
     }
 
     // ---------------------------------------------------------- 审核

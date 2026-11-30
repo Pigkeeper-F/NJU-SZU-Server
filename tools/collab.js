@@ -566,11 +566,37 @@ class CollabStore {
     return full ? { ...base, snapshot: record.snapshot, comments: record.review.comments, history: record.history } : base;
   }
 
-  async getSubmission(projectId, submissionId, { withSnapshot = true } = {}) {
-    const file = await this._submissionFile(projectId, submissionId);
-    const record = await this._readJson(file, null);
-    if (!record) throw fail('提交记录不存在', 'COLLAB_SUBMISSION_NOT_FOUND', 404);
-    return this._publicSubmission(record, withSnapshot);
+  /**
+   * 【按学生分仓 · 2026-11-30 修复】导师要审的是「所有学生」的提交，但这些记录
+   * 不在导师自己的分仓（'teacher'）里，而分别在 stu-xxx 下。原来的 review/getSubmission
+   * 只按导师自己的 projectId 找文件，拿到学生的 submissionId 必然 404（实测确认）。
+   *
+   * 这里做一次定位：先按给定的 projectId 找；找不到且允许跨仓（导师）时，
+   * 扫 projects/ 下所有分仓，按提交 id 命中返回「真实所在分仓 + 记录」。
+   * 返回 null 表示确实不存在。
+   */
+  async _locateSubmission(projectId, submissionId, { crossProject = false } = {}) {
+    const safe = safeId(submissionId, '提交标识');
+    const direct = path.join(this._submissionsDir(projectId), safe + '.json');
+    const hit = await this._readJson(direct, null);
+    if (hit) return { projectId, file: direct, record: hit };
+    if (!crossProject) return null;
+
+    const projectsRoot = path.join(this.base, 'projects');
+    const names = await fs.readdir(projectsRoot).catch(() => []);
+    for (const name of names) {
+      if (name.startsWith('.') || name === projectId) continue;
+      const file = path.join(projectsRoot, name, 'submissions', safe + '.json');
+      const record = await this._readJson(file, null);
+      if (record) return { projectId: name, file, record };
+    }
+    return null;
+  }
+
+  async getSubmission(projectId, submissionId, { withSnapshot = true, crossProject = false } = {}) {
+    const found = await this._locateSubmission(projectId, submissionId, { crossProject });
+    if (!found) throw fail('提交记录不存在', 'COLLAB_SUBMISSION_NOT_FOUND', 404);
+    return this._publicSubmission(found.record, withSnapshot);
   }
 
   /**
@@ -585,10 +611,11 @@ class CollabStore {
     if (!content) throw fail('批注内容不能为空');
     if (anchor !== null) object(anchor, '批注锚点');
 
-    return locked('submission:' + projectId + ':' + submissionId, async () => {
-      const file = await this._submissionFile(projectId, submissionId);
-      const record = await this._readJson(file, null);
-      if (!record) throw fail('提交记录不存在', 'COLLAB_SUBMISSION_NOT_FOUND', 404);
+    // 导师可能审别的学生分仓里的提交，锁键用「真实所在分仓」在定位后再拼。
+    return locked('submission-locate:' + submissionId, async () => {
+      const found = await this._locateSubmission(projectId, submissionId, { crossProject: true });
+      if (!found) throw fail('提交记录不存在', 'COLLAB_SUBMISSION_NOT_FOUND', 404);
+      const { file, record } = found;
       if (!Array.isArray(record.review.comments)) record.review.comments = [];
       if (record.review.comments.length >= MAX_COMMENTS) throw fail('批注数量已达上限');
 
@@ -616,10 +643,10 @@ class CollabStore {
     const noteText = text(note || '', '审核意见', MAX_NOTE_CHARS).trim();
     if (decision === 'rejected' && !noteText) throw fail('打回必须写明理由');
 
-    return locked('submission:' + projectId + ':' + submissionId, async () => {
-      const file = await this._submissionFile(projectId, submissionId);
-      const record = await this._readJson(file, null);
-      if (!record) throw fail('提交记录不存在', 'COLLAB_SUBMISSION_NOT_FOUND', 404);
+    return locked('submission-locate:' + submissionId, async () => {
+      const found = await this._locateSubmission(projectId, submissionId, { crossProject: true });
+      if (!found) throw fail('提交记录不存在', 'COLLAB_SUBMISSION_NOT_FOUND', 404);
+      const { file, record } = found;
       if (record.status !== 'pending') {
         throw fail('这条提交已经审过了（当前状态：' + record.status + '）', 'COLLAB_ALREADY_REVIEWED', 409);
       }
