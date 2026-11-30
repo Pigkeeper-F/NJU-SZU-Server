@@ -50,6 +50,79 @@ function writeText(file, text) {
   fs.writeFileSync(file, text, 'utf8');
 }
 
+/**
+ * 逐篇要点的人可读文档（notes.md）。
+ *
+ * 为什么需要：CSV/JSON 里"文中未说明"占满一屏，用户会以为没抽到东西。
+ * 其实很多候选只有题录、没有全文——模型不可能从标题里编出方法学。
+ * 这份文档把每篇的**证据等级**摆在最前面，并给出该怎么补齐的建议。
+ */
+function buildNotesMarkdown(meta, notes) {
+  const lines = [];
+  const total = notes.length;
+  const fulltext = notes.filter((note) => note && note.evidence && note.evidence !== '仅题录').length;
+  const titleOnly = total - fulltext;
+
+  lines.push('# 逐篇要点');
+  lines.push('');
+  lines.push('- 主题：' + (meta.topic || '（未填）'));
+  lines.push('- 检索式：' + (meta.query || '（空）'));
+  lines.push('- 候选 ' + (meta.candidate_count || 0) + ' 篇，初筛保留 ' + (meta.screened_count || 0) + ' 篇');
+  lines.push('- **有全文 ' + fulltext + ' 篇，仅题录 ' + titleOnly + ' 篇**');
+  if (meta.retrieved_at) lines.push('- 检索时间：' + meta.retrieved_at);
+  lines.push('');
+
+  if (titleOnly > 0) {
+    lines.push('> 说明：标「仅题录」的条目只有标题/作者/年份，**没有正文**。'
+      + '方法、数据、效应量这类字段本来就不在题录里，显示"文中未说明"是如实记录，不是抽取失败。'
+      + '需要这些字段请先补全文（后续「全文获取」阶段），再重新抽取。');
+    lines.push('');
+  }
+
+  notes.forEach((note, index) => {
+    if (!note || typeof note !== 'object') return;
+    const evidence = note.evidence || '未标注';
+    lines.push('## ' + (index + 1) + '. ' + (note.title || '（无标题）'));
+    lines.push('');
+    const meta2 = [note.authors, note.year, note.venue, note.doi ? 'DOI ' + note.doi : '']
+      .filter(Boolean).join(' · ');
+    if (meta2) lines.push('> ' + meta2);
+    lines.push('');
+    lines.push('- **证据等级**：' + evidence
+      + (evidence === '仅题录' ? '（无正文，下列字段仅供参考）' : ''));
+    if (note.source) lines.push('- **来源**：' + note.source);
+    if (note.id) lines.push('- **候选编号**：' + note.id);
+    lines.push('');
+    for (const field of NOTE_FIELDS) {
+      const label = NOTE_LABELS[field] || field;
+      const value = note[field];
+      if (value === undefined || value === null || value === '') continue;
+      lines.push('- **' + label + '**：' + String(value));
+    }
+    lines.push('');
+  });
+
+  if (!notes.length) {
+    lines.push('（本次没有保留任何候选，因此没有逐篇要点。）');
+    lines.push('');
+  }
+  return lines.join('\n');
+}
+
+//: 字段的中文标签（写进 notes.md，别让用户对着英文键名猜）。
+const NOTE_LABELS = {
+  question: '研究问题',
+  data: '数据来源',
+  method: '方法',
+  population: '研究对象',
+  outcome: '结局指标',
+  unit: '单位',
+  conditions: '实验条件',
+  effect: '效应量',
+  conclusion: '结论',
+  limitation: '局限'
+};
+
 function csvCell(value) {
   const text = value === null || value === undefined ? '' : String(value);
   return /[",\n\r]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
@@ -554,6 +627,15 @@ async function runResearchStage({ job, modelCfg, callModel, onEvent } = {}) {
     ...NOTE_FIELDS
   ]));
   files.push('research/notes.csv');
+
+  // 【逐篇要点文档 · 2026-11-30 主人要求】原来只产出 JSON 和 CSV，
+  // CSV 打开是一堆"文中未说明"，看起来像"没抽到论文内容"。
+  // 补一份人可读的 notes.md：每篇列出题录 + 已抽取的字段，
+  // **并明确标出这篇是"仅有题录"还是"读到全文"**——
+  // 只有题录时模型当然抽不出方法/数据，那不是 bug，要在文档里说清楚。
+  const notesMdFile = path.join(outDir, 'notes.md');
+  writeText(notesMdFile, buildNotesMarkdown(meta, notes));
+  files.push('research/notes.md');
 
   const synthesisFile = path.join(outDir, 'synthesis.json');
   writeJson(synthesisFile, { meta, ...synthesis, error: synthesisError });

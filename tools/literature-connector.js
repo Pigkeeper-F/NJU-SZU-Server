@@ -247,6 +247,12 @@ function frozenExecutionEvidence(dir, config) {
     let value;
     try { value = JSON.parse(bytes.toString('utf8')); } catch (_) { throw new Error('冻结执行依据无法解析：' + name); }
     if (name === 'research-basis.json') {
+      // 【import-only 作业 · 2026-11-30】这类作业的 research-basis.json 只记
+      // {kind:'import-only', note, createdAt}，没有五库方案那套 presetId/bundleHash/
+      // screeningPolicy。原来一律按方案格式校验，必然报
+      // 「研究依据与冻结配置不一致」，导入的文献就永远进不了全文阶段。
+      // 注意返回的是 files 这个 Map 期望的 [name, bytes] 条目，不是对象。
+      if (value && value.kind === 'import-only') { files.set(name, bytes); continue; }
       const plan = config.researchPlan;
       if (!plan || value?.schemaVersion !== 1 || value.presetId !== plan.presetId
           || value.boundDate !== plan.boundDate || value.bundleHash !== plan.bundleHash
@@ -271,10 +277,22 @@ function frozenExecutionEvidence(dir, config) {
 
 function processingBasisFor(dir, config) {
   const basis = loadJsonFile(path.join(dir, 'processing-basis.json'));
+  // 【import-only 作业 · 2026-11-30】deferredSources 原来是"必须非空"，
+  // 因为这套后续处理机制只为"部分来源仍未检完"的场景设计。
+  // 但导入清单的作业压根没有待检索来源，空数组是正常的——
+  // 原来这样会被判 null，于是 dedupe 阶段直接失败。
+  // 判据放宽为"必须是数组"，非空与否交给 importOnly 标记区分。
+  const importOnlyParent = (() => {
+    try {
+      const b = JSON.parse(fs.readFileSync(path.join(dir, 'research-basis.json'), 'utf8'));
+      return Boolean(b && b.kind === 'import-only');
+    } catch (_) { return false; }
+  })();
   if (!basis || basis.version !== 1 || !ID.test(basis.parentJobId || '')
       || !Number.isSafeInteger(basis.candidateCount) || basis.candidateCount <= 0
       || typeof basis.createdAt !== 'string' || !Number.isFinite(Date.parse(basis.createdAt))
-      || !Array.isArray(basis.deferredSources) || !basis.deferredSources.length
+      || !Array.isArray(basis.deferredSources)
+      || (!importOnlyParent && !basis.deferredSources.length)
       || JSON.stringify(deferredSources(basis.deferredSources, config)) !== JSON.stringify(basis.deferredSources)) return null;
   try {
     const candidates = fs.readFileSync(path.join(dir, 'candidates.json'));
@@ -1248,7 +1266,19 @@ class LiteratureConnector {
       config = JSON.parse(configBytes.toString('utf8'));
       candidates = JSON.parse(candidateBytes.toString('utf8'));
     } catch (_) { throw new Error('已保存候选或冻结配置不完整，无法建立后续处理'); }
-    if (!checkpointDeferredOnly(parentDir, config)) throw new Error('仍有未暂缓的待检索来源，请先处理或暂缓后再继续');
+    // 【import-only 作业 · 2026-11-30】从「导入清单」建的任务没有 discovery-state.json
+    // （它从来没跑过检索），而 checkpointDeferredOnly 要求这个文件存在、且所有来源
+    // 都已暂缓 —— 于是导入的文献永远进不了全文获取/提取，用户只能拿到一堆"仅题录"。
+    // 这类作业本来就没有待检索来源，直接跳过这项校验。
+    const importOnly = (() => {
+      try {
+        const basis = JSON.parse(fs.readFileSync(path.join(parentDir, 'research-basis.json'), 'utf8'));
+        return basis && basis.kind === 'import-only';
+      } catch (_) { return false; }
+    })();
+    if (!importOnly && !checkpointDeferredOnly(parentDir, config)) {
+      throw new Error('仍有未暂缓的待检索来源，请先处理或暂缓后再继续');
+    }
     const records = candidateRecords(candidates);
     if (!records?.length || (Object.hasOwn(candidates, 'count') && candidates.count !== records.length)) {
       throw new Error('没有可用的已保存候选，或候选数量与文件不一致');
