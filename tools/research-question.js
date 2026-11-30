@@ -199,18 +199,27 @@ function planPrompt(idea, sources) {
     '}',
     '',
     '要求：',
-    '1. dimensions 给 3–5 个维度，每个维度 3–6 个关键词或同义词。',
+    '1. dimensions 给 3–5 个维度，每个维度 3–6 个关键词或同义词（只用于展示检索思路）。',
     '2. queries 给 3 条不同角度的检索式：一条宽口径（覆盖该方向主要工作）、一条聚焦方法、',
     '   一条聚焦具体对象/场景。每条要说明检索意图。',
-    '3. perSource 必须覆盖下列每一个目标来源，每个来源一条、按该来源自己的语法写；',
+    // 【检索式别太杂 · 2026-11-30 主人实测】原来只要求"按来源语法写"，模型就把
+    // 维度的所有同义词整锅端进一条式子，动辄十几个 OR 嵌套。知网这种库直接搜不到
+    // 任何东西（实测：第二个括号里出现 fish/culture/brand/meme 这类无区分度的泛词）。
+    '3. **检索式必须克制**（这条最重要，违反会导致数据库返回零结果）：',
+    '   - 最多 2–3 个 AND 组；每组里 OR 的同义词不超过 4 个，优先用**最有区分度的核心术语**；',
+    '   - 不要把"生态/文化/品牌"这类和主题只有松散关联的泛词塞进 OR——它们会把结果淹掉；',
+    '   - 一个概念的多个语言版本（中文/英文/繁体）保留 2 个常用的即可，不要穷举；',
+    '   - 中文库（知网/万方）用中文关键词为主，不要混大量英文；英文库反之；',
+    '   - 整条检索式（含括号与引号）**控制在 150 字符以内**，超过就必须删减。',
+    '4. perSource 必须覆盖下列每一个目标来源，每个来源一条、按该来源自己的语法写；',
     '   不要把一条检索式原样复制给所有来源。各源语法：'
   ];
   for (const key of sources) {
     lines.push('   - ' + key + '（' + ((registry.sourceOf(key) && registry.sourceOf(key).label) || key) + '）：' + (SOURCE_SYNTAX[key] || '自然语言关键词'));
   }
   lines.push(
-    '4. 不要编造具体文献或结果；这里只负责把想法转成检索。',
-    '5. 只输出 JSON。',
+    '5. 不要编造具体文献或结果；这里只负责把想法转成检索。',
+    '6. 只输出 JSON。',
     '',
     '目标来源：' + sources.join('、'),
     '研究想法：' + idea
@@ -270,7 +279,125 @@ async function planQueries({ idea, sources, callModel, modelCfg } = {}) {
       });
     }
   }
+  // 【检索式瘦身 · 2026-11-30】提示词约束之外再兜一层：模型仍可能给出
+  // 十几个 OR 嵌套的长式子，知网这类库会直接返回零结果。
+  // 这里对每条 perSource 做一次确定性收缩，并在 rationale 里写明改了什么，
+  // 让用户知道"为什么和模型给的不一样"。
+  perSource = perSource.map((item) => {
+    const slimmed = slimQuery(item.query);
+    if (!slimmed.changed) return item;
+    return {
+      ...item,
+      query: slimmed.query,
+      rationale: (item.rationale ? item.rationale + ' ' : '')
+        + '（系统已精简：' + slimmed.note + '，避免过宽的检索式查不到结果）'
+    };
+  });
   return { idea: text, dimensions, queries, sources: targets, perSource };
+}
+
+/**
+ * 把过宽/过长的检索式收窄（确定性规则，不依赖模型）。
+ *
+ * 触发条件与动作（保守：只在明显过宽时动）：
+ *  · 单个 OR 组里超过 4 个词 → 保留前 4 个（模型通常把最有区分度的放前面）
+ *  · 出现≥2 个 AND 组时，整体超过 150 字符 → 只保留前 2 个 AND 组
+ *  · 仍然超长 → 砍到最长 150 字符的合法边界
+ */
+function slimQuery(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return { query: text, changed: false, note: '' };
+  const notes = [];
+  let out = text;
+
+  // 【只在明显过宽时动手】2026-11-30：先加个总闸——式子不长、OR 总量不多就不碰。
+  // 实测过：一组 5 个同义词是合理的（"大米/稻米/粳米/籼米/糯米"都要），硬砍会丢掉
+  // 有用的区分词。所以门槛设在"确实过宽"的位置：长度 >150 或 OR 总数 >10。
+  const orCount = (text.match(/\bOR\b/gi) || []).length;
+  const tooLong = text.length > 150;
+  const tooManyOrs = orCount > 10;
+  if (!tooLong && !tooManyOrs) return { query: text, changed: false, note: '' };
+
+  // 逐个顶层括号组处理：把组内超过 4 个的 OR 项截断
+  const shrinkGroup = (group) => {
+    // group 形如 ("a" OR "b" OR c)
+    const inner = group.slice(1, -1);
+    const parts = splitTopLevel(inner, 'OR');
+    if (parts.length <= 4) return group;
+    notes.push('有 OR 组从 ' + parts.length + ' 个词减到 4 个');
+    return '(' + parts.slice(0, 4).join(' OR ') + ')';
+  };
+  let shrunk = '';
+  let depth = 0, buffer = '', i = 0;
+  while (i < out.length) {
+    const ch = out[i];
+    if (ch === '(') {
+      if (depth === 0) buffer = '';
+      else buffer += ch;
+      depth += 1;
+    } else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) {
+        shrunk += shrinkGroup('(' + buffer + ')');
+        buffer = '';
+      } else {
+        buffer += ch;
+      }
+    } else if (depth > 0) {
+      buffer += ch;
+    } else {
+      shrunk += ch;
+    }
+    i += 1;
+  }
+  if (depth > 0) shrunk += buffer;   // 括号不配平就原样保留
+  out = shrunk;
+
+  // 整体过长：只保留前两个 AND 组
+  if (out.length > 150) {
+    const groups = splitTopLevel(out, 'AND');
+    if (groups.length > 2) {
+      out = groups.slice(0, 2).join(' AND ');
+      notes.push('AND 组从 ' + groups.length + ' 个减到 2 个');
+    }
+  }
+  // 兜底截断：不能切断引号/括号，退到最近的安全分隔处
+  if (out.length > 150) {
+    const cut = out.slice(0, 150);
+    const safe = Math.max(cut.lastIndexOf(' AND '), cut.lastIndexOf(')'), cut.lastIndexOf(' '));
+    out = (safe > 40 ? out.slice(0, safe) : cut).trim();
+    if (out.endsWith('AND') || out.endsWith('OR')) out = out.replace(/\s*(AND|OR)\s*$/, '').trim();
+    notes.push('长度截到 150 字符以内');
+  }
+
+  const changed = out !== text;
+  return { query: out, changed, note: notes.join('；') };
+}
+
+/** 按顶层（不在括号/引号内）的分隔符切分。 */
+function splitTopLevel(text, separator) {
+  const parts = [];
+  let depth = 0, quoted = false, current = '';
+  const token = ' ' + separator + ' ';
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '"') quoted = !quoted;
+    if (!quoted) {
+      if (ch === '(') depth += 1;
+      else if (ch === ')') depth -= 1;
+      else if (depth === 0 && text.slice(i, i + token.length).toUpperCase() === token.toUpperCase()) {
+        parts.push(current.trim());
+        current = '';
+        i += token.length;
+        continue;
+      }
+    }
+    current += ch;
+    i += 1;
+  }
+  parts.push(current.trim());
+  return parts.filter((part) => part);
 }
 
 // ---------------------------------------------------------------------------
