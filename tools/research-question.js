@@ -172,13 +172,65 @@ function asList(value, limit) {
 // ---------------------------------------------------------------------------
 
 //: 各来源的检索语法差异。写进提示词，避免模型把 Scholar 的语法照搬给所有源。
+// 【知网语法 · 2026-11-30 实测修正】原来这里写「AND / OR / NOT 连接」是**错的**。
+// 在知网真实页面上实测（kns8s 结果页，kw 参数）：
+//   ("微生物油脂" OR "单细胞油脂") AND ("水产饲料" OR "水产养殖")  → 0 条
+//   微生物油脂 水产饲料                                          → 1 条  ✓
+//   微生物油脂+单细胞油脂                                        → 881 条 ✓（+ 是"或"）
+//   微生物油脂 AND 水产饲料                                      → 1 条（AND 被当普通词）
+//   引号里的词照样能搜到 → 知网把双引号当字面字符忽略
+// 即：知网是「空格=与、+=或」，**不认 AND/OR/NOT，也不认括号组合**。
+// 照搬 Google 语法必然 0 条 —— 这就是主人一直搜不到东西的原因。
 const SOURCE_SYNTAX = {
   'google-scholar': 'Google Scholar：短语用双引号，OR / AND 连接，必要时加括号',
-  'cnki': '中国知网：中文关键词，AND / OR / NOT 连接；短语用英文双引号，不要写英文数据库字段标签',
-  'wanfang': '万方：中文关键词，多个词用空格或 AND 连接；不要照搬英文字段标签',
+  'cnki': '中国知网：**只能用知网自己的语法**——多个词用空格分隔表示"并且"，'
+    + '同义词用 + 号连接表示"或者"（例：微生物油脂+单细胞油脂 水产饲料）。'
+    + '**不要写 AND / OR / NOT，不要加括号，不要用双引号**（知网会把它们当普通字符，导致 0 条结果）。'
+    + '**必须用中文关键词**：实测纯英文式在知网搜出 100 万+ 条（等于没筛）。'
+    + '控制在 2–3 个中文词 / 每组同义词不超过 3 个——词太多会变成 0 条。',
+  'wanfang': '万方：中文关键词，多个词用空格分隔（与）。同义词可用 OR，但优先用空格收窄',
   'web-of-science': 'Web of Science：主题检索用 TS=(...)，AND / OR / NOT 连接，短语用双引号',
   'scopus': 'Scopus：字段检索用 TITLE-ABS-KEY(...)，AND / OR 连接，短语用双引号'
 };
+
+/**
+ * 把模型给的通用布尔检索式转成**知网能执行**的形式（2026-11-30）。
+ *
+ * 知网实测规律（见上面 SOURCE_SYNTAX 的注释）：
+ *   空格 = 与，+ = 或；不认 AND/OR/NOT/括号/双引号。
+ * 所以这里做一次确定性翻译：每组内部的 OR 变成 +，组与组之间变成空格，
+ * 括号全部去掉。宁可式子看起来朴素，也要它能真的搜到东西。
+ */
+function toCnkiSyntax(raw) {
+  let text = String(raw || '').trim();
+  if (!text) return text;
+
+  // 1) 去掉双引号（知网当字面字符，只会干扰匹配）
+  text = text.replace(/[""]/g, '').replace(/"/g, '');
+
+  // 2) 顶层按 AND 切成若干组
+  const andGroups = splitTopLevel(text, 'AND');
+  const rendered = [];
+  for (const group of andGroups) {
+    let inner = group.trim();
+    // 去掉包裹的括号
+    while (/^\(.*\)$/.test(inner)) inner = inner.slice(1, -1).trim();
+    if (!inner) continue;
+    // 组内的 OR 同义词 → 用 + 连接（知网的"或"）
+    const orParts = splitTopLevel(inner, 'OR')
+      .map(part => part.replace(/^\(+/, '').replace(/\)+$/, '').trim())
+      .map(part => part.replace(/\s+/g, ' ').trim())
+      .filter(Boolean);
+    if (!orParts.length) continue;
+    // 同义词里如果有空格（多个词），知网会理解成"与"，这通常也合理；
+    // 但用 + 连接时每项要整体作为一个检索词，所以内部的空格保留即可。
+    rendered.push(orParts.join('+'));
+  }
+  if (!rendered.length) return text.replace(/\b(AND|OR|NOT)\b/gi, ' ').replace(/[()]/g, ' ').replace(/\s+/g, ' ').trim();
+  // 3) 组与组之间是"与"→ 空格
+  return rendered.join(' ').replace(/\s+/g, ' ').trim();
+}
+
 
 function normalizePlanSources(sources) {
   const requested = Array.isArray(sources) ? sources.map((item) => String(item || '').trim()).filter(Boolean) : [];
@@ -284,6 +336,19 @@ async function planQueries({ idea, sources, callModel, modelCfg } = {}) {
   // 这里对每条 perSource 做一次确定性收缩，并在 rationale 里写明改了什么，
   // 让用户知道"为什么和模型给的不一样"。
   perSource = perSource.map((item) => {
+    // 知网：先把布尔语法翻成它认的「空格=与、+=或」，再去掉多余括号/引号。
+    // 不转的话必定 0 条（实测见 SOURCE_SYNTAX 注释）。
+    if (item.source === 'cnki') {
+      const translated = toCnkiSyntax(item.query);
+      if (translated && translated !== item.query) {
+        return {
+          ...item,
+          query: translated,
+          rationale: (item.rationale ? item.rationale + ' ' : '')
+            + '（已按知网语法改写：知网不认 AND/OR 和括号，这里用空格表示"并且"、+ 表示"或者"）'
+        };
+      }
+    }
     const slimmed = slimQuery(item.query);
     if (!slimmed.changed) return item;
     return {
