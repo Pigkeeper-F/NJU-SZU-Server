@@ -147,12 +147,21 @@
       const section = document.getElementById('codex-connection');
       // 服务器模式一律不进下面的本机分支：即使连接区还没建出来（section 为 null），
       // 也不能把文案写成「登录本机 Codex」/「未连接，请先安装 Codex CLI」。
-      if (backendPicker) { backendPicker.value = 'api'; backendPicker.disabled = true; }
+      if (backendPicker) {
+        backendPicker.value = 'api';
+        backendPicker.disabled = true;
+        // 线上根本没有本机 Codex，把那个选项删掉，免得用户选到一个必然失败的项。
+        const codexOption = backendPicker.querySelector('option[value="codex"]');
+        if (codexOption) codexOption.remove();
+      }
       if (!section) return;
       {
+        // 「对话助手」保留但只说明现状：线上固定 API 对话。其余（登录/检查/模型）全部隐藏。
         section.querySelectorAll('label').forEach(label => {
           const select = label.querySelector('select');
-          if (!select || select.id !== 'ai-backend') label.hidden = true;
+          const isBackend = select && select.id === 'ai-backend';
+          if (!isBackend) { label.hidden = true; return; }
+          if (label.firstChild && label.firstChild.nodeType === 3) label.firstChild.textContent = '对话助手（线上固定）';
         });
         if (loginButton) loginButton.hidden = true;
         if (refreshButton) refreshButton.hidden = true;
