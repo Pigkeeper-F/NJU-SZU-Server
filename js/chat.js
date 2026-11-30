@@ -4459,6 +4459,27 @@
   }
 
   root.ModuleSpace = { render: render, sendText: sendText, isBusy: isBusy, discussDownloadVerification: discussDownloadVerification, snapshotContext: snapshotContext, resetContext: resetContext };
+  // 【运行模式 · 2026-11-30 修复】以前只在 buildResearchPanel（进入文献调研环节）里才会
+  // 拉来源清单 / 探测运行模式，于是 codex.js 的 renderConnection() 在工作台首页或别的
+  // 环节渲染时，root.__yanxuRuntimeMode 还是空的 —— 服务器版照样显示「登录本机 Codex」
+  // 和「未连接，请先安装 Codex CLI」（真机实测：等 6 秒、切到文献环节都还是未设置）。
+  // 现在启动即探测一次，不依赖面板；失败按本机处理，不锁死本机用户。
+  (function bootRuntimeMode() {
+    var apply = function (mode) {
+      runtimeMode = mode;
+      try { root.__yanxuRuntimeMode = mode; } catch (e) { /* 忽略 */ }
+      if (typeof root.dispatchEvent === 'function' && typeof root.CustomEvent === 'function') {
+        try { root.dispatchEvent(new root.CustomEvent('yanxu:runtime-mode', { detail: { mode: mode } })); } catch (e) { /* 忽略 */ }
+      }
+    };
+    if (runtimeMode) { apply(runtimeMode); return; }
+    if (runtimeModeRequested) return;
+    runtimeModeRequested = true;
+    researchGet('/api/runtime').then(function (data) {
+      apply(data && data.mode === 'server' ? 'server' : 'local');
+    }).catch(function () { apply('local'); });
+  })();
+
   // 【调试 · 2026-11-26】来源清单的加载状态，排查"一直显示正在读取"用
   root.ChatSourceDebug = function () {
     return {

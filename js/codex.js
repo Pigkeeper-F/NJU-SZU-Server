@@ -145,7 +145,11 @@
     // 判据是 root.__yanxuRuntimeMode（chat.js 探到 /api/runtime 后写入）。
     if (root.__yanxuRuntimeMode === 'server') {
       const section = document.getElementById('codex-connection');
-      if (section) {
+      // 服务器模式一律不进下面的本机分支：即使连接区还没建出来（section 为 null），
+      // 也不能把文案写成「登录本机 Codex」/「未连接，请先安装 Codex CLI」。
+      if (backendPicker) { backendPicker.value = 'api'; backendPicker.disabled = true; }
+      if (!section) return;
+      {
         section.querySelectorAll('label').forEach(label => {
           const select = label.querySelector('select');
           if (!select || select.id !== 'ai-backend') label.hidden = true;
@@ -154,7 +158,6 @@
         if (refreshButton) refreshButton.hidden = true;
         if (loginLink) loginLink.hidden = true;
         if (modelPicker) modelPicker.hidden = true;
-        if (backendPicker) { backendPicker.value = 'api'; backendPicker.disabled = true; }
         if (connectionStatus) {
           connectionStatus.textContent = '线上版使用「API 对话」：服务器没有本机 Codex，也无法扫码登录。'
             + '请在左下角「添加 API」里填自己的 Key，或选服务器公共模型。';
@@ -4700,6 +4703,10 @@
     if (id) task(id).filesOpen = false;
     files.open = false;
   }
+  // 【运行模式 · 2026-11-30 修复】运行模式是异步探到的（chat.js 启动时打 /api/runtime）。
+  // 首次 render() 时 __yanxuRuntimeMode 往往还没设置，服务器版就会先画出「登录本机 Codex」
+  // 然后一直不纠正（实测：等 6 秒、切环节都还是旧样子）。收到就绪事件后补一次重绘。
+  root.addEventListener('yanxu:runtime-mode', () => { try { render(); } catch (e) { /* 忽略 */ } });
   document.addEventListener('pointerdown', event => {
     const files = panel.querySelector('.codex-attachments[open]');
     if (files && !files.contains(event.target)) closeFiles();
