@@ -458,3 +458,29 @@ body:has(.collab-relogin-banner) .app-shell { padding-top: 38px; }
 @media (max-width: 620px) {
   .collab-relogin-banner { flex-wrap: wrap; gap: 8px; }
 }
+
+/* 【提交进度 · 2026-11-30】抽屉顶部的"提交当前进度到服务器"。
+   与「提交给导师审核」不同：这个只是同步，不冻结快照。 */
+.collab-progress-bar {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel-2);
+}
+.collab-push-btn {
+  width: 100%;
+  box-sizing: border-box;
+}
+.collab-push-btn:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+.collab-progress-tip {
+  margin-top: 6px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted);
+  word-break: break-word;
+}
+.collab-progress-tip:empty { display: none; }
+.collab-progress-tip[data-tone="ok"] { color: #1f6b2c; }
+.collab-progress-tip[data-tone="error"] { color: var(--danger); }

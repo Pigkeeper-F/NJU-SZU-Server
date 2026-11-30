@@ -73,6 +73,45 @@
     meta.id = 'collab-meta';
     drawer.appendChild(meta);
 
+    // 【提交进度 · 2026-11-30 主人要求】一个明确的按钮，点一下就把当前任务进度
+    // 推到服务器。放在抽屉顶部（登录后所有角色都可见），不用去翻各个模块。
+    // 与「提交给导师审核」不同：那个会冻结快照送审，这个只是同步进度、之后还能改。
+    var progressBar = el('div', 'collab-progress-bar');
+    progressBar.id = 'collab-progress-bar';
+    var pushBtn = el('button', 'status-btn status-btn-primary collab-push-btn', '提交当前进度到服务器');
+    pushBtn.type = 'button';
+    pushBtn.addEventListener('click', function () {
+      if (!root.Collab || typeof root.Collab.pushProgress !== 'function') return;
+      var Store = root.Store;
+      if (!Store || typeof Store.getState !== 'function') return;
+      var tip = document.getElementById('collab-progress-tip');
+      pushBtn.disabled = true;
+      pushBtn.textContent = '正在提交…';
+      if (tip) { tip.textContent = ''; tip.removeAttribute('data-tone'); }
+      root.Collab.pushProgress(Store.getState()).then(function (result) {
+        pushBtn.disabled = false;
+        pushBtn.textContent = '提交当前进度到服务器';
+        if (tip) {
+          // 明确回一份"传了什么"，不然用户没法确认进度真的上去了
+          tip.textContent = '✓ 已提交（第 ' + result.revision + ' 版）：' + result.summary
+            + ' · ' + fmtTime(result.at);
+          tip.setAttribute('data-tone', 'ok');
+        }
+      }).catch(function (error) {
+        pushBtn.disabled = false;
+        pushBtn.textContent = '提交当前进度到服务器';
+        if (tip) {
+          tip.textContent = '提交失败：' + ((error && error.message) || '网络异常');
+          tip.setAttribute('data-tone', 'error');
+        }
+      });
+    });
+    progressBar.appendChild(pushBtn);
+    var progressTip = el('div', 'collab-progress-tip');
+    progressTip.id = 'collab-progress-tip';
+    progressBar.appendChild(progressTip);
+    drawer.appendChild(progressBar);
+
     panelBody = el('div', 'collab-body');
     panelBody.id = 'collab-body';
     drawer.appendChild(panelBody);
@@ -85,6 +124,20 @@
     ensureDrawer();
     drawer.hidden = false;
     document.body.classList.add('collab-open');
+    // 【提交进度 · 2026-11-30】没登录协作账号时按钮直接禁用并说明原因，
+    // 别让用户点了才看到"还没有登录"。
+    var bar = document.getElementById('collab-progress-bar');
+    var tip = document.getElementById('collab-progress-tip');
+    var btn = bar && bar.querySelector('.collab-push-btn');
+    var loggedIn = Boolean(root.Collab && root.Collab.isLoggedIn && root.Collab.isLoggedIn());
+    if (btn) {
+      btn.disabled = !loggedIn;
+      btn.textContent = '提交当前进度到服务器';
+    }
+    if (tip) {
+      tip.textContent = loggedIn ? '' : '提交进度需要先登录协作账号（左下角齿轮 → 师生协作，或在登录页注册）。';
+      if (loggedIn) tip.removeAttribute('data-tone'); else tip.setAttribute('data-tone', 'error');
+    }
     reload();
   }
 

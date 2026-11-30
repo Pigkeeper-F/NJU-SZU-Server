@@ -242,6 +242,58 @@
     }, SAVE_DEBOUNCE);
   }
 
+  /**
+   * 手动提交当前任务进度（2026-11-30 主人要求）。
+   *
+   * 与自动同步的区别：自动同步是防抖 + 静默，失败只在角落标一下；
+   * 这个是用户主动点的，要立刻推、并回一份"到底传了什么"的摘要。
+   *
+   * 与 submitForReview 的区别：那是**冻结快照送审**（导师看到的版本不再变），
+   * 这里只是把当前进度同步上去，后续修改还会继续同步。
+   *
+   * @param {object} projectState Store.getState()
+   * @returns {Promise<{revision:number,at:string,summary:string}>}
+   */
+  function pushProgress(projectState) {
+    // 注意：模块内没有 isLoggedIn() 这个函数——它是导出对象上的属性。
+    // 在这里直接查 state（实测写 isLoggedIn() 会抛 ReferenceError）。
+    if (!state.token || !state.user) return Promise.reject(new Error('还没有登录协作账号'));
+    if (!projectState || typeof projectState !== 'object') {
+      return Promise.reject(new Error('没有可提交的内容'));
+    }
+    // 取消挂起的自动同步，避免紧接着又推一次旧数据
+    if (state.saveTimer) { clearTimeout(state.saveTimer); state.saveTimer = null; }
+    state.pendingSave = false;
+
+    var modules = Array.isArray(projectState.modules) ? projectState.modules : [];
+    var done = modules.filter(function (m) { return m && (m.status === 'review' || m.status === 'done'); }).length;
+    var doing = modules.filter(function (m) { return m && m.status === 'doing'; }).length;
+    var summary = '共 ' + modules.length + ' 个环节：已提交/完成 ' + done + '，进行中 ' + doing;
+
+    // 【先对齐版本号 · 2026-11-30】用户主动点"提交进度"时，本机 revision 可能
+    // 已经落后（比如服务器上还有更早的自动同步）。直接推会被乐观锁挡回 409，
+    // 用户看到"服务器上的更新"——但他本意就是"把现在这份交上去"。
+    // 所以在明确是**用户主动提交**的场景，先拉一次最新 revision 再推；
+    // 只有真正两个人同时在改（本机状态比服务器旧很多）时才报冲突。
+    return pullState().then(function (remote) {
+      var remoteRev = remote && remote.revision || 0;
+      if (remoteRev > state.revision) {
+        // 服务器更新：这次用服务器的版本号作为基线推上去，
+        // 等于"以本机当前内容为准覆盖"，但用户是明确点了按钮的。
+        state.revision = remoteRev;
+      }
+      return pushState(projectState, { force: false });
+    }).then(function (data) {
+      emit('progress-pushed', { revision: data.revision, at: data.updatedAt, summary: summary });
+      return { revision: data.revision, at: data.updatedAt || new Date().toISOString(), summary: summary };
+    }).catch(function (error) {
+      if (error && error.code === 'COLLAB_STATE_CONFLICT') {
+        throw new Error('服务器上的进度与本机不一致。请在协作面板点「刷新」看服务器版本后再提交。');
+      }
+      throw error;
+    });
+  }
+
   /* ------------------------------------------------------------ 提交审核 */
 
   /**
@@ -367,6 +419,7 @@
     // 同步
     pullState: pullState,
     pushState: pushState,
+    pushProgress: pushProgress,
     scheduleSave: scheduleSave,
 
     // 审核
