@@ -4,7 +4,10 @@
   "version": "1.0.0",
   "scripts": {
     "start": "node tools/start-workbench.js",
-    "check": "node --check server.js && node --check js/chat.js && node --check js/api-keys.js"
+    "check": "node --check server.js && node --check js/chat.js && node --check js/api-keys.js",
+    "mcp": "node tools/mcp-server.js"
   },
-  "engines": { "node": ">=18" }
+  "engines": {
+    "node": ">=18"
+  }
 }
