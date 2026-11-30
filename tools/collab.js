@@ -237,7 +237,12 @@ class CollabStore {
     const targetRole = ROLES.includes(role) ? role : 'student';
     const name = String(username || '').trim();
     const guest = !name;
-    const targetProject = projectId ? safeId(projectId, '项目标识') : 'main';
+    // 【按学生分仓 · 2026-11-30 主人要求】原来所有人共用 projectId='main'，
+    // 几个人同时用会互相看到对方的提交，容易串数据。
+    // 现在：显式传 projectId 就用它（留给"按课题共享"扩展），否则按身份自动分：
+    //   学生 → stu-<用户名>（互不可见）；导师 → 固定 'teacher' 视图（看所有人的提交）。
+    // 旧数据仍在 projects/main，不迁移也不删（主人选择"保留旧数据"）。
+    let targetProject = projectId ? safeId(projectId, '项目标识') : '';
 
     let resolvedRole = targetRole;
     let resolvedName = name || '访客';
@@ -275,6 +280,21 @@ class CollabStore {
       }
       resolvedRole = ROLES.includes(account.role) ? account.role : 'student';
       resolvedName = account.username;
+    }
+
+    // 身份确定之后再定分仓（访客也各占一格，避免互相看到）
+    if (!targetProject) {
+      if (guest) {
+        // 访客没有稳定名字，按角色给一个专用格：不同访客仍会共享，
+        // 但不会再和学生/导师的数据混在一起。访客场景本来就是体验用。
+        targetProject = resolvedRole === 'teacher' ? 'guest-teacher' : 'guest-student';
+      } else {
+        const slug = String(resolvedName).toLowerCase()
+          .replace(/[^a-z0-9\u4e00-\u9fa5.-]+/g, '-')
+          .replace(/^-+|-+$/g, '')
+          .slice(0, 40) || 'user';
+        targetProject = resolvedRole === 'teacher' ? 'teacher' : 'stu-' + slug;
+      }
     }
 
     const token = randomToken();
@@ -473,23 +493,47 @@ class CollabStore {
     return (versions.length ? Math.max(...versions) : 0) + 1;
   }
 
+  /**
+   * 列出提交。
+   * @param {string} projectId 单个项目；传 '*' 表示**跨所有项目**（导师视图用）。
+   * @param {object} filter { moduleId, status, byKey, by }
+   *
+   * 【按学生分仓 · 2026-11-30】分仓之后，导师要能看到**所有学生**的提交，
+   * 不能只看自己那格（'teacher'）。所以这里支持 projectId='*'：
+   * 扫 projects/ 下所有目录并合并，每条记录带上它所属的 projectId，
+   * 导师就能按学生区分了。
+   */
   async listSubmissions(projectId, filter = {}) {
-    const dir = this._submissionsDir(projectId);
-    const files = await fs.readdir(dir).catch(error => {
-      if (error.code === 'ENOENT') return [];
-      throw error;
-    });
+    const roots = [];
+    if (projectId === '*') {
+      const projectsRoot = path.join(this.base, 'projects');
+      const names = await fs.readdir(projectsRoot).catch(() => []);
+      for (const name of names) {
+        if (name.startsWith('.')) continue;
+        roots.push({ projectId: name, dir: path.join(projectsRoot, name, 'submissions') });
+      }
+    } else {
+      roots.push({ projectId, dir: this._submissionsDir(projectId) });
+    }
+
     const out = [];
-    for (const file of files) {
-      if (!file.endsWith('.json') || file.startsWith('.')) continue;
-      const record = await this._readJson(path.join(dir, file), null);
-      if (!record || typeof record.id !== 'string') continue;
-      if (filter.moduleId && record.moduleId !== filter.moduleId) continue;
-      if (filter.status && record.status !== filter.status) continue;
-      // 归属按 key 比对；老记录没有 key 时退回用户名（兼容修复前的数据）
-      if (filter.byKey && (record.submittedByKey || record.submittedBy) !== filter.byKey) continue;
-      if (filter.by && record.submittedBy !== filter.by) continue;
-      out.push(record);
+    for (const root of roots) {
+      const files = await fs.readdir(root.dir).catch(error => {
+        if (error.code === 'ENOENT') return [];
+        throw error;
+      });
+      for (const file of files) {
+        if (!file.endsWith('.json') || file.startsWith('.')) continue;
+        const record = await this._readJson(path.join(root.dir, file), null);
+        if (!record || typeof record.id !== 'string') continue;
+        if (filter.moduleId && record.moduleId !== filter.moduleId) continue;
+        if (filter.status && record.status !== filter.status) continue;
+        // 归属按 key 比对；老记录没有 key 时退回用户名（兼容修复前的数据）
+        if (filter.byKey && (record.submittedByKey || record.submittedBy) !== filter.byKey) continue;
+        if (filter.by && record.submittedBy !== filter.by) continue;
+        // 跨项目时把来源项目带上，导师一眼看出是哪个学生/课题
+        out.push(record.projectId ? record : { ...record, projectId: root.projectId });
+      }
     }
     out.sort((a, b) => (a.submittedAt < b.submittedAt ? 1 : a.submittedAt > b.submittedAt ? -1 : 0));
     return out;
@@ -499,6 +543,9 @@ class CollabStore {
   _publicSubmission(record, full = false) {
     const base = {
       id: record.id,
+      // 【按学生分仓 · 2026-11-30】带上分仓标识，导师视图才能分清是哪个学生/课题。
+      // 老记录（分仓前）没有 projectId 字段，退回 'main'。
+      projectId: record.projectId || 'main',
       moduleId: record.moduleId,
       moduleName: record.moduleName,
       version: record.version,

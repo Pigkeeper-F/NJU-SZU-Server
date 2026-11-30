@@ -807,6 +807,8 @@
     runtimeModeRequested = true;
     var finish = function (mode) {
       runtimeMode = mode;
+      // 同步到全局：codex.js / research-model.js 用它决定是否隐藏"本机 Codex"相关 UI
+      try { root.__yanxuRuntimeMode = mode; } catch (e) { /* 忽略 */ }
       var waiters = runtimeModeWaiters.slice();
       runtimeModeWaiters.length = 0;
       for (var i = 0; i < waiters.length; i++) {
@@ -866,6 +868,9 @@
       if (data && (data.runtimeMode === 'server' || data.runtimeMode === 'local')) {
         runtimeMode = data.runtimeMode;
         runtimeModeRequested = true;
+        // 【服务器模式 · 2026-11-30】同步到全局，供 codex.js / research-model.js 读取：
+        // 线上版要隐藏"登录本机 Codex"这类远程根本用不了的按钮。
+        root.__yanxuRuntimeMode = runtimeMode;
       }
       literatureSourceCache = list;
       literatureSourceError = '';
@@ -1623,11 +1628,23 @@
     // 改成：本机抓取（Chrome 直接弹出来）→ 导出清单 → 服务器导入 → 交给老师。
     if (runtimeMode === 'server') runBtn.disabled = true;
     actions.appendChild(runBtn);
+    // 【一键同步 · 2026-11-30 主人要求】学生在本机抓完，点一下就把结果传到 18700，
+    // 不用在"导出 CSV → 服务器导入"之间来回折腾。
+    // 只在**本机**显示：服务器上没有本地作业可传，那是接收方。
+    if (runtimeMode !== 'server') {
+      var syncBtn = el('button', 'quiet-button research-sync-btn', '同步到服务器');
+      syncBtn.type = 'button';
+      syncBtn.title = '把这个任务的候选与调研结果整体传到服务器（老师就能看到）';
+      syncBtn.addEventListener('click', function () {
+        syncJobToServer(mod, state, syncBtn);
+      });
+      actions.appendChild(syncBtn);
+    }
     if (runtimeMode === 'server') {
       actions.appendChild(el('span', 'research-runtime-note',
         '文献抓取在你自己的电脑上跑（那边会直接弹出 Chrome，登录/验证都正常）：'
-        + '本机打开 http://localhost:8123/ 检索，检索完在结果区点「导出候选清单」，'
-        + '再回到这里用「导入清单」把文件传上来。服务器只负责保存和给老师看。'));
+        + '本机打开 http://localhost:8123/ 检索，检索完点「同步到服务器」，'
+        + '结果就会出现在这里（老师也能看到）。服务器只负责保存和展示。'));
     }
     // 【待处理来源 · 2026-11-28】有来源要求人工登录/过验证码时，直接给一个按钮打开
     // 那个页面。原来只写一句「可到文献挖掘面板继续」，但用户就在九步面板里，
@@ -2257,7 +2274,47 @@
   }
 
   /** 环节① · 人工初筛：写 screening.json，再抽要点与研究空白。 */
+  /**
+   * 把当前任务的检索产物同步到服务器（2026-11-30 主人要求）。
+   * 学生在本机抓完点一下，老师在 18700 上就能看到，不用导出再导入。
+   */
+  function syncJobToServer(mod, state, button) {
+    var jobId = state.jobId
+      || (mod.params && typeof mod.params.researchJobId === 'string' ? mod.params.researchJobId : '');
+    if (!jobId) {
+      state.message = '还没有检索作业——先在本机跑一次检索';
+      render();
+      return;
+    }
+    var Collab = root.Collab;
+    if (!Collab || typeof Collab.syncLiteratureJob !== 'function') {
+      state.message = '同步模块未加载（请刷新页面）';
+      render();
+      return;
+    }
+    var label = button ? button.textContent : '';
+    if (button) { button.disabled = true; button.textContent = '正在同步…'; }
+    state.message = '正在把检索结果同步到服务器…';
+    render();
+    Collab.syncLiteratureJob(jobId, {
+      topic: state.topic || '',
+      query: state.query || '',
+      sources: Array.isArray(state.sources) ? state.sources.slice() : []
+    }).then(function (result) {
+      state.message = '已同步到服务器：' + ((result && result.synced) || 0) + ' 个文件'
+        + '（候选 ' + ((result && result.count) || 0) + ' 条）。老师在 18700 的「审核待办 / 我的提交」里能看到。';
+      if (button) { button.disabled = false; button.textContent = label; }
+      render();
+    }).catch(function (error) {
+      state.message = '同步失败：' + ((error && error.message) || '网络异常')
+        + '（服务器地址可在「师生协作」面板里改，默认 http://114.212.75.219:18700）';
+      if (button) { button.disabled = false; button.textContent = label; }
+      render();
+    });
+  }
+
   function runResearchScreen(mod) {
+
     var state = uiOf(mod.id).research;
     if (!state || state.screeningBusy || !state.jobId) return;
     var all = (state.candidates || []).map(function (c) { return c.id; });

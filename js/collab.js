@@ -22,8 +22,35 @@
   var TOKEN_KEY = 'yanxu_collab_token';
   var USER_KEY = 'yanxu_collab_user';
   var SNAPSHOT_KEY = 'yanxu_collab_snapshot';   // 最近一次服务器快照的元信息
+  // 【本机→服务器 · 2026-11-30】学生在本机干活时，协作请求要打到**服务器**，
+  // 不是本机的 localhost。存一个可配置的基址（默认指向部署好的 18700）。
+  var SERVER_KEY = 'yanxu_collab_server';
   var POLL_INTERVAL = 5000;
   var SAVE_DEBOUNCE = 900;
+
+  /** 协作请求的基址：本机模式用配置的服务器，服务器模式用同源。 */
+  function apiBase() {
+    // 服务器部署（公网打开）：同源即可
+    try {
+      var host = String(location.hostname || '');
+      var isLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1';
+      if (!isLocal) return '';
+    } catch (e) { return ''; }
+    // 本机：读配置的服务器地址；没配就用默认
+    var saved = '';
+    try { saved = localStorage.getItem(SERVER_KEY) || ''; } catch (e) { saved = ''; }
+    return saved ? saved.replace(/\/+$/, '') : 'http://114.212.75.219:18700';
+  }
+
+  function serverBase() { return apiBase() || ''; }
+
+  function setServer(base) {
+    try {
+      var clean = String(base || '').trim().replace(/\/+$/, '');
+      if (clean) localStorage.setItem(SERVER_KEY, clean);
+      else localStorage.removeItem(SERVER_KEY);
+    } catch (e) { /* 忽略 */ }
+  }
 
   var state = {
     token: null,
@@ -81,7 +108,7 @@
     var controller = typeof AbortController === 'function' ? new AbortController() : null;
     var timer = controller ? setTimeout(function () { controller.abort(); }, opts.timeout || 15000) : null;
 
-    return fetch('/api/collab' + path, {
+    return fetch(apiBase() + '/api/collab' + path, {
       method: opts.method || (opts.body !== undefined ? 'POST' : 'GET'),
       headers: headers,
       body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
@@ -294,6 +321,75 @@
     });
   }
 
+  /**
+   * 把本机的文献作业产物整体推到服务器（2026-11-30 主人要求）。
+   *
+   * 为什么需要：抓取必须在本机（服务器 headless 过不了验证码、访问不了 Google），
+   * 但老师要在服务器上看。原来只能"导出 CSV → 到服务器导入"，来回折腾。
+   * 这里直接从本机服务读产物、POST 到服务器的 /api/literature/sync-job，
+   * 服务器解包成自己的作业目录，后续全文/提取/审核照常。
+   *
+   * @param {string} jobId 本机作业 id
+   * @param {object} info { topic, query, sources }
+   * @returns {Promise<{jobId, synced, count}>}
+   */
+  function syncLiteratureJob(jobId, info) {
+    if (!jobId) return Promise.reject(new Error('还没有检索作业，先跑一次检索'));
+    var base = serverBase();
+    if (!base) return Promise.reject(new Error('当前就在服务器上，不需要同步'));
+
+    // 要传的文件：候选清单 + 调研结果（服务端有同名白名单）
+    var wanted = [
+      'run_config.json', 'candidates.json', 'candidates.csv',
+      'research/notes.json', 'research/notes.csv', 'research/notes.md',
+      'research/synthesis.json', 'research/synthesis.md',
+      'research/gaps.json', 'research/gaps.md',
+      'research/matrix.csv', 'research/matrix.md',
+      'research/screening.json', 'research/screening_result.json'
+    ];
+
+    var files = {};
+    var readOne = function (name) {
+      // 本机服务的下载接口能按名读作业目录里的产物
+      return fetch('/api/literature/download?id=' + encodeURIComponent(jobId)
+        + '&name=' + encodeURIComponent(name), { headers: { 'X-Workbench': '1' } })
+        .then(function (response) {
+          if (!response.ok) return null;          // 该文件不存在 → 跳过
+          return response.text();
+        })
+        .catch(function () { return null; });
+    };
+
+    var chain = Promise.resolve();
+    wanted.forEach(function (name) {
+      chain = chain.then(function () {
+        return readOne(name).then(function (text) {
+          if (typeof text === 'string' && text.trim()) files[name] = text;
+        });
+      });
+    });
+
+    return chain.then(function () {
+      if (!files['candidates.json']) throw new Error('本机没有候选清单可同步（先完成一次检索）');
+      return fetch(base + '/api/literature/sync-job', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Workbench': '1' },
+        body: JSON.stringify({
+          jobId: jobId,
+          topic: (info && info.topic) || '',
+          query: (info && info.query) || '',
+          sources: (info && info.sources) || [],
+          files: files
+        })
+      });
+    }).then(function (response) {
+      return response.json().catch(function () { return {}; }).then(function (data) {
+        if (!response.ok) throw new Error(data && data.error ? data.error : ('服务器返回 HTTP ' + response.status));
+        return data;
+      });
+    });
+  }
+
   /* ------------------------------------------------------------ 提交审核 */
 
   /**
@@ -421,6 +517,10 @@
     pushState: pushState,
     pushProgress: pushProgress,
     scheduleSave: scheduleSave,
+    // 【本机→服务器 · 2026-11-30】服务器地址读写 + 直接把文献作业推上去
+    serverBase: serverBase,
+    setServer: setServer,
+    syncLiteratureJob: syncLiteratureJob,
 
     // 审核
     submitForReview: submitForReview,

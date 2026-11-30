@@ -865,7 +865,13 @@ async function handleCollab(req, res, url) {
 
     if (req.method === 'GET' && route === 'submissions') {
       const session = await requireSession();
-      const projectId = projectOf(session, url.searchParams.get('project'));
+      // 【按学生分仓 · 2026-11-30】导师要看**所有学生**的提交，不能只看自己那格。
+      // 学生仍只看自己的（byKey 过滤），且只看自己那格的数据。
+      // 显式传 project=xxx 时按指定项目查（留给"按课题"扩展）。
+      const requested = url.searchParams.get('project');
+      const projectId = session.role === 'teacher' && !requested
+        ? '*'
+        : projectOf(session, requested);
       const list = await store.listSubmissions(projectId, {
         moduleId: url.searchParams.get('module') || undefined,
         status: url.searchParams.get('status') || undefined,
@@ -878,7 +884,9 @@ async function handleCollab(req, res, url) {
     if (req.method === 'GET' && route === 'todo') {
       const session = await requireSession();
       if (session.role !== 'teacher') return sendJson(res, 403, { error: '只有导师有审核待办', code: 'COLLAB_WRONG_ROLE' });
-      const projectId = projectOf(session, url.searchParams.get('project'));
+      // 同上：导师的待办要覆盖所有学生的分仓
+      const requested = url.searchParams.get('project');
+      const projectId = requested ? projectOf(session, requested) : '*';
       return sendJson(res, 200, { todo: await store.pendingTodo(projectId) });
     }
 
@@ -1251,6 +1259,128 @@ async function handleLiterature(req, res, url) {
         const message = (error && error.message) || '选题拆解失败';
         return sendJson(res, researchErrorStatus(message), { error: message });
       }
+    }
+    // 【一键同步 · 2026-11-30 主人要求】学生在自己电脑抓完文献，点一次就把结果传到服务器，
+    // 不用先导出 CSV 再在服务器上导入。
+    //
+    // 为什么是这个形状：
+    //  · 抓取必须在本机（服务器 headless 过不了验证码、访问不了 Google Scholar），
+    //    但老师要在服务器上看，所以要有一个"把产物整体搬过去"的通道。
+    //  · 传的是**作业产物**（候选清单 + 调研结果），不是浏览器状态；
+    //    服务端解包成自己的 .workbench 作业目录，后续全文/提取/审核全部照常走。
+    //  · 用 JSON 而不是 multipart：零依赖、能复用 readBody 的大小限制，
+    //    单包上限 20MB（候选 2000 条 + 调研结果足够）。
+    if (req.method === 'POST' && route === '/api/literature/sync-job') {
+      const raw = await readBody(req, 20 * 1024 * 1024);
+      let data;
+      try { data = JSON.parse(raw.toString('utf8')); } catch (_) { throw new Error('同步内容不是合法 JSON'); }
+      const allowedFiles = new Set([
+        'run_config.json', 'candidates.json', 'candidates.csv', 'research-basis.json',
+        'research/notes.json', 'research/notes.csv', 'research/notes.md',
+        'research/synthesis.json', 'research/synthesis.md',
+        'research/gaps.json', 'research/gaps.md',
+        'research/matrix.csv', 'research/matrix.md',
+        'research/screening.json', 'research/screening_result.json'
+      ]);
+      const files = (data && typeof data.files === 'object' && data.files) || {};
+      const names = Object.keys(files);
+      if (!names.length) throw new Error('没有可同步的文件');
+      if (names.length > 30) throw new Error('同步文件过多（上限 30）');
+      for (const name of names) {
+        // 白名单 + 拒路径穿越：只接受上面列出的相对路径
+        if (!allowedFiles.has(name)) throw new Error('不允许同步该文件：' + name);
+        if (typeof files[name] !== 'string') throw new Error('文件内容必须是文本：' + name);
+        if (Buffer.byteLength(files[name], 'utf8') > 16 * 1024 * 1024) throw new Error('单个文件过大：' + name);
+      }
+      if (!files['candidates.json']) throw new Error('同步内容缺少候选清单');
+      // 用 import-job 建一个承载作业（不触发任何抓取），再把产物写进去
+      const topic = typeof data.topic === 'string' ? data.topic.trim().slice(0, 500) : '';
+      const sources = Array.isArray(data.sources) && data.sources.length
+        ? data.sources.filter((k) => typeof k === 'string' && k).slice(0, 10) : ['cnki'];
+      const config = normalizeLiteratureConfig({
+        topic: topic || '本机同步的检索结果',
+        query: (typeof data.query === 'string' && data.query.trim()) ? data.query.trim().slice(0, 4000) : '（本机检索后同步）',
+        sources, sourceQueries: {}, limit: 10
+      }, { executable: true });
+      const job = scholar.start(config, false, 'discover', null, {
+        basis: { kind: 'import-only', note: '从本机工作台同步过来的检索结果', createdAt: new Date().toISOString() }
+      });
+      for (const name of names) {
+        const target = path.join(job.dir, name);
+        if (!target.startsWith(job.dir + path.sep)) throw new Error('路径非法：' + name);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, files[name], 'utf8');
+      }
+      // 重新读一遍作业，让 files 列表包含同步进来的内容
+      const refreshed = scholar.loadPersisted(job.id) || job;
+      return sendJson(res, 201, {
+        ok: true, jobId: job.id, synced: names.length,
+        files: names, count: (() => {
+          try { return (JSON.parse(files['candidates.json']).records || []).length; } catch (_) { return 0; }
+        })()
+      });
+    }
+    // 【PDF 上传 · 2026-11-30 主人要求】学生在自己电脑上用机构权限下好了 PDF，
+    // 传上来让服务器上的作业也有正文——不然导过去只有题目摘要，抽取全是"文中未说明"。
+    //
+    // 做法：写入 fulltext/materials/<paperId>-<safeName>.pdf，并在 materials.json
+    // 里登记为 main_pdf / downloaded，后续 fulltext / extract 阶段就能读到。
+    // 单文件上限 40MB（一篇论文足够），只收 application/pdf 或 .pdf。
+    if (req.method === 'POST' && route === '/api/literature/upload-pdf') {
+      const data = JSON.parse(await readLiteratureBody(req, 60 * 1024 * 1024));
+      const jobId = typeof data.jobId === 'string' ? data.jobId.trim() : '';
+      const paperId = typeof data.paperId === 'string' ? data.paperId.trim() : '';
+      const filename = typeof data.filename === 'string' ? data.filename : '';
+      const base64 = typeof data.content === 'string' ? data.content : '';
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(jobId)) {
+        throw Object.assign(new Error('检索任务标识无效'), { status: 400 });
+      }
+      if (!paperId || !/^[A-Za-z0-9._-]{1,120}$/.test(paperId)) {
+        throw Object.assign(new Error('文献标识无效'), { status: 400 });
+      }
+      if (!base64) throw Object.assign(new Error('文件内容为空'), { status: 400 });
+      const buffer = Buffer.from(base64, 'base64');
+      if (!buffer.length) throw Object.assign(new Error('文件内容无法解码'), { status: 400 });
+      if (buffer.length > 40 * 1024 * 1024) throw Object.assign(new Error('PDF 超过 40MB 上限'), { status: 413 });
+      // 只收 PDF：查文件头（%PDF-）
+      if (buffer.subarray(0, 5).toString('latin1') !== '%PDF-') {
+        throw Object.assign(new Error('这不是 PDF 文件（文件头不是 %PDF-）'), { status: 400 });
+      }
+      const jobDir = path.join(ROOT, '.workbench', 'literature', jobId);
+      if (!fs.existsSync(jobDir)) throw Object.assign(new Error('检索任务不存在'), { status: 404 });
+      release = literatureAuxiliary.acquire();
+      const job = literatureAuxiliary.job(jobId);
+
+      const safeName = (String(filename || 'paper.pdf').replace(/[^\w.-]+/g, '_').slice(0, 80));
+      const displayName = safeName.toLowerCase().endsWith('.pdf') ? safeName : safeName + '.pdf';
+      const relPath = 'fulltext/materials/' + paperId + '-' + displayName;
+      const target = path.join(jobDir, relPath);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, buffer);
+
+      // 登记到 materials.json（没有就建）
+      const manifestPath = path.join(jobDir, 'fulltext', 'materials.json');
+      let manifest = null;
+      try { manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')); } catch (_) { manifest = null; }
+      if (!manifest || !Array.isArray(manifest.papers)) {
+        manifest = { version: 1, papers: [] };
+      }
+      let entry = manifest.papers.find((p) => p && p.paper_id === paperId);
+      if (!entry) { entry = { paper_id: paperId, title: String(data.title || '').slice(0, 600), materials: [] }; manifest.papers.push(entry); }
+      entry.main_pdf_status = 'downloaded';
+      entry.materials = (Array.isArray(entry.materials) ? entry.materials : []).filter((m) => m && m.role !== 'main_pdf');
+      entry.materials.push({
+        role: 'main_pdf',
+        path: relPath,
+        download_status: 'downloaded',
+        source: 'uploaded',
+        bytes: buffer.length,
+        uploadedAt: new Date().toISOString()
+      });
+      fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+      scholar.registerFiles(job, ['fulltext/materials.json', relPath]);
+      scholar.persist(job);
+      return sendJson(res, 201, { ok: true, paperId, path: relPath, bytes: buffer.length });
     }
     // 【人工初筛 · 2026-10-20】POST /api/literature/research-screen：把人的初筛结果写进作业目录。
     // 要点抽取只对保留的候选做；被排除的条目连同理由一起留档（可溯源、可回看）。

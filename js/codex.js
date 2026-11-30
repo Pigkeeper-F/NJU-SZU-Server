@@ -137,6 +137,32 @@
     const state = Store.getState();
     const mod = state.modules.find(item => item.id === state.activeModuleId);
     const t = mod ? task(mod.id) : preferences;
+    // 【服务器模式 · 2026-11-30 主人要求】线上版（18700）根本登录不了本机 Codex：
+    // 那台机器没装 CLI、也没人能在上面扫码。所以服务器上：
+    //   · 不显示「登录本机 Codex」「Codex 模型」「检查连接」；
+    //   · 助手强制走 API 对话；
+    //   · 状态文案改成说明"线上用 API"，不再红字催登录。
+    // 判据是 root.__yanxuRuntimeMode（chat.js 探到 /api/runtime 后写入）。
+    if (root.__yanxuRuntimeMode === 'server') {
+      const section = document.getElementById('codex-connection');
+      if (section) {
+        section.querySelectorAll('label').forEach(label => {
+          const select = label.querySelector('select');
+          if (!select || select.id !== 'ai-backend') label.hidden = true;
+        });
+        if (loginButton) loginButton.hidden = true;
+        if (refreshButton) refreshButton.hidden = true;
+        if (loginLink) loginLink.hidden = true;
+        if (modelPicker) modelPicker.hidden = true;
+        if (backendPicker) { backendPicker.value = 'api'; backendPicker.disabled = true; }
+        if (connectionStatus) {
+          connectionStatus.textContent = '线上版使用「API 对话」：服务器没有本机 Codex，也无法扫码登录。'
+            + '请在左下角「添加 API」里填自己的 Key，或选服务器公共模型。';
+        }
+        section.querySelectorAll('[data-api-settings]').forEach(item => { item.hidden = false; });
+        return;
+      }
+    }
     backendPicker.value = t.backend || 'codex'; backendPicker.disabled = !!t.busy;
     modelPicker.replaceChildren();
     const initial = node('option', '工作台默认 · ' + (account?.model || '登录后显示')); initial.value = ''; modelPicker.append(initial);

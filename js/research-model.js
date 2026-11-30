@@ -17,6 +17,14 @@
       mod = current;
     }
     let choice = mod.params?.researchBackend || 'follow';
+    // 【服务器模式 · 2026-11-30】线上版（18700）没有本机 Codex，也扫不了码。
+    // 用户没显式选过后端时直接走 API，别让他掉进"请先登录 Codex"的死路
+    // （主人实测：一打开服务器版，顶部就红字催登录，可远程根本登不上）。
+    if (choice === 'follow' && root.__yanxuRuntimeMode === 'server') {
+      const credential = root.ApiKeys?.getActiveCredential();
+      if (credential) return { backend: 'api', credential };
+      return { backend: 'api', settings: {} };
+    }
     if (choice === 'follow') {
       if (root.CodexUI?.useCodex(mod)) choice = 'codex';
       else {
