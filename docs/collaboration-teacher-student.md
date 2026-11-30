@@ -90,8 +90,11 @@ projects/<projectId>/submissions/<id>.json   提交快照 + 审核记录
 ## 四、已知边界
 
 1. **导师身份可自选**：知道测试码的人都能选"导师"。要真权限得接学校账号。
-2. **所有学生共用一个项目**（`projectId = main`）。多人同时用会看到彼此的提交。
-   要分项目需要前端加项目选择器 + 服务端按项目隔离（接口已支持 `projectId` 参数）。
+2. **按学生分仓**（2026-11-30）：学生 → `stu-<用户名>`、导师 → `teacher`、
+   访客 → `guest-student|guest-teacher`，互不可见。导师的待办/提交列表跨全部
+   分仓（`projectId='*'`），审核时用 `_locateSubmission()` 定位到记录真实所在分仓
+   再写回——**不要**按导师自己的 `teacher` 分仓找文件（那样一律 404）。
+   旧数据仍在 `projects/main`，未迁移。访客之间仍共享同一格。
 3. **文件/附件不同步**：只同步项目状态（模块、文档、消息、执行记录元信息），
    上传的原始数据文件、`.workbench` 里的任务产物仍在服务器本机，不在同步范围内。
 4. **无实时协作光标**：只有 5 秒轮询，不是 Google Docs 那种实时同步。
@@ -171,3 +174,20 @@ rm -rf /home/LZ/yanxu/repo/.workbench/collab/projects/main/submissions/
 ```
 
 会话默认 30 天过期，过期后需重新登录。
+
+### 分仓后的跨仓审核（2026-11-30 修复记录）
+
+分仓改造最初只把 `/submissions`、`/todo`、`/changes` 改成跨项目扫，
+`/review`、`/comment`、`/submissions/<id>` 仍按调用者自己的分仓找文件。
+导师的会话分仓是 `teacher`，学生的提交在 `stu-<name>`，于是导师点「打回」时
+一律 404「提交记录不存在」——整条审核链断掉，界面上就是"点了没反应"。
+
+修复：新增 `_locateSubmission(projectId, submissionId, {crossProject})`，
+先查给定分仓，找不到且允许跨仓时扫 `projects/` 下所有分仓，
+返回 `{projectId, file, record}`；`review` / `addComment` 按返回的 `file` 写回，
+锁键改用 `'submission-locate:' + submissionId`（定位前拿不到真实分仓）。
+
+真机验收（服务器 114.212.75.219:18700，11 步）：
+学生 A 提交 → 导师待办可见 → 导师打开含快照的详情 → 批注 201 → 打回 200 →
+学生端看到 `rejected` + 批注 → 学生越权 review 403 → 学生 B 跨仓读 A 的提交 404 →
+学生重提 v2 → 导师通过 → 最终 v1=rejected、v2=approved。
