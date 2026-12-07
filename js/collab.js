@@ -36,7 +36,12 @@
       var isLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1';
       if (!isLocal) return '';
     } catch (e) { return ''; }
-    // 本机：读配置的服务器地址；没配就用默认
+    // 本机：读配置的服务器地址；没配就用默认。
+    // 但 8123 以外的本机端口通常是“服务器模式”的本地验收副本，
+    // 此时必须同源，否则会把登录/协作请求发到线上 18700。
+    var port = '';
+    try { port = String(location.port || ''); } catch (e) { port = ''; }
+    if (port && port !== '8123') return '';
     var saved = '';
     try { saved = localStorage.getItem(SERVER_KEY) || ''; } catch (e) { saved = ''; }
     return saved ? saved.replace(/\/+$/, '') : 'http://114.212.75.219:18700';
@@ -130,7 +135,7 @@
   /* ------------------------------------------------------------ 登录 */
 
   /**
-   * 登录。测试码 + 自选身份（主人 2026-11-25 定：输 nailong 都能进，角色自己选）。
+   * 登录。测试码 + 自选身份（测试码由部署配置提供，角色由登录页选择）。
    * legacy：把浏览器 localStorage 里已有的老账号带上去，服务器认领后即可跨设备使用。
    */
   function login(code, role, username, password) {
@@ -534,4 +539,46 @@
     startPolling: startPolling,
     stopPolling: stopPolling
   };
+  // 【教师专属免密入口 · 2026-12-07】打开 #magic=<口令> 自动登入 teacher 账号并擦除地址栏口令
+  (function tryMagicLogin() {
+    try {
+      if (typeof location === 'undefined') return;
+      var hash = String(location.hash || '');
+      var match = hash.match(/[#&]magic=([A-Za-z0-9_-]{12,128})/);
+      if (!match) return;
+      var magic = match[1];
+      if (typeof history !== 'undefined' && history.replaceState) {
+        history.replaceState(null, '', location.pathname + location.search);
+      }
+      fetch(apiBase() + '/api/collab/magic-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify({ magic: magic }),
+        cache: 'no-store'
+      }).then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (data) {
+          if (!r.ok || !data.token) throw new Error(data.error || '免密登录失败');
+          state.token = data.token;
+          state.user = {
+            username: data.username, role: data.role,
+            guest: Boolean(data.guest), projectId: data.projectId
+          };
+          state.online = true;
+          writeLS(TOKEN_KEY, data.token);
+          writeLS(USER_KEY, state.user);
+          if (root.Session && typeof root.Session.set === 'function') {
+            root.Session.set(data.username);
+          }
+          if (/login\.html$/i.test(location.pathname)) {
+            location.replace('index.html');
+          } else {
+            location.reload();
+          }
+        });
+      }).catch(function (err) {
+        if (root.console) root.console.warn('[Collab] magic-login failed:', err && err.message);
+      });
+    } catch (e) {}
+  })();
+
 })(typeof window !== 'undefined' ? window : this);

@@ -120,15 +120,163 @@
     finally { t.loading = false; render(); }
   }
   function button(label, action, disabled, primary) { const el = node('button', label, primary ? 'primary-button' : 'quiet-button'); el.type = 'button'; el.disabled = !!disabled; el.onclick = action; return el; }
+  const openSearch = document.createElement('section');
+  openSearch.className = 'open-lit-card';
+  const openHead = node('div', '', 'open-lit-head');
+  openHead.append(node('h3', '开放文献检索（OpenAlex + PubMed）'));
+  const form = document.createElement('form');
+  form.className = 'open-lit-form';
+  const sourceSelect = document.createElement('select');
+  sourceSelect.className = 'open-lit-select';
+  sourceSelect.setAttribute('aria-label', '选择开放文献来源');
+  [
+    ['all', '全部开放库 (OpenAlex + PubMed)'],
+    ['openalex', 'OpenAlex (中英文全学科)'],
+    ['pubmed', 'PubMed (生物农医)']
+  ].forEach(([val, label]) => {
+    const opt = document.createElement('option');
+    opt.value = val; opt.textContent = label;
+    sourceSelect.append(opt);
+  });
+  const query = document.createElement('input');
+  query.className = 'open-lit-input';
+  query.type = 'search';
+  query.required = true;
+  query.maxLength = 300;
+  query.placeholder = '输入中英文关键词或 DOI（如：heat stress broiler / 奶牛 热应激）';
+  query.setAttribute('aria-label', '开放文献检索词');
+  const submit = node('button', '搜索文献', 'primary-button');
+  submit.type = 'submit';
+  const status = node('p', '直连 OpenAlex 与 PubMed，秒搜全球题录与摘要；点击标题可通过 DOI/校园网直达原文，或一键带入下方对话聊思路。', 'open-lit-status');
+  status.setAttribute('role', 'status');
+  const results = document.createElement('ul');
+  results.className = 'open-lit-list';
+  form.append(sourceSelect, query, submit);
+  openSearch.append(openHead, form, status, results);
+
+  async function openRequest(action, payload) {
+    const token = root.Collab?.getState()?.token;
+    const response = await fetch('/api/literature/' + action, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Workbench': '1',
+        ...(token ? { Authorization: 'Bearer ' + token } : {})
+      },
+      body: JSON.stringify(payload)
+    });
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({}));
+      throw new Error(error.error || '文献服务暂不可用。');
+    }
+    return response;
+  }
+
+  function sendPaperToChat(row) {
+    const input = document.getElementById('composer-input');
+    if (!input) {
+      status.textContent = '未找到下方对话框，请先切换到可对话区域。';
+      return;
+    }
+    const lines = [
+      '请帮我解读下面这篇文献的核心研究问题、方法与可借鉴的研究思路：',
+      '标题：' + (row.title || ''),
+      [row.authors ? '作者：' + row.authors : '', row.journal ? '期刊：' + row.journal : '', row.year ? '年份：' + row.year : ''].filter(Boolean).join(' ｜ '),
+      row.doi ? 'DOI：' + row.doi : '',
+      row.abstract ? '摘要：' + row.abstract : '（开放库未返回摘要，可结合标题与领域知识先梳理讨论框架）'
+    ].filter(Boolean);
+    input.value = lines.join('\n');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.focus();
+    status.textContent = '已将《' + (row.title || '该文献').slice(0, 32) + '…》填入下方对话框，点击“发送”即可与 AI 讨论思路。';
+  }
+
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    submit.disabled = true;
+    results.replaceChildren();
+    status.textContent = '正在检索开放文献库…';
+    try {
+      const response = await openRequest('open-search', { query: query.value, source: sourceSelect.value });
+      const { results: rows } = await response.json();
+      for (const row of rows) {
+        const item = document.createElement('li');
+        item.className = 'open-lit-item';
+        const titleRow = node('div', '', 'open-lit-title-row');
+        const link = node('a', row.title || '查看原文', 'open-lit-link');
+        link.href = row.url || '#';
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        const badge = node('span', row.source || '开放库', 'open-lit-badge');
+        titleRow.append(badge, link);
+        item.append(titleRow);
+
+        const metaParts = [
+          row.authors,
+          row.journal,
+          row.year,
+          Number.isFinite(row.citedBy) ? ('被引 ' + row.citedBy) : '',
+          row.doi ? ('DOI: ' + row.doi) : ''
+        ].filter(Boolean);
+        if (metaParts.length) item.append(node('div', metaParts.join(' · '), 'open-lit-meta'));
+
+        if (row.abstract) {
+          const abs = document.createElement('details');
+          abs.className = 'open-lit-abstract';
+          abs.append(node('summary', '查看摘要'), node('p', row.abstract));
+          item.append(abs);
+        }
+
+        const actRow = node('div', '', 'open-lit-actions');
+        actRow.append(button('带入对话聊思路', () => sendPaperToChat(row), false, true));
+        if (row.pdfUrl) {
+          const pdfLink = node('a', '打开开放 PDF / 原文', 'quiet-button');
+          pdfLink.href = row.pdfUrl;
+          pdfLink.target = '_blank';
+          pdfLink.rel = 'noopener noreferrer';
+          actRow.append(pdfLink);
+        }
+        if (row.fullTextId) {
+          actRow.append(button('下载 PMC 全文 XML', async ev => {
+            const control = ev.currentTarget;
+            control.disabled = true;
+            try {
+              const res = await openRequest('open-fulltext', { id: row.fullTextId });
+              const href = URL.createObjectURL(await res.blob());
+              const file = document.createElement('a');
+              file.href = href;
+              file.download = row.fullTextId + '.xml';
+              file.click();
+              setTimeout(() => URL.revokeObjectURL(href), 1000);
+              status.textContent = '已下载 PMC 开放全文 ' + row.fullTextId + '.xml。';
+            } catch (error) {
+              status.textContent = error.message;
+            } finally {
+              control.disabled = false;
+            }
+          }));
+        }
+        item.append(actRow);
+        results.append(item);
+      }
+      status.textContent = rows.length ? ('检索完成，共 ' + rows.length + ' 条结果（点击标题可直达原文，或点“带入对话聊思路”）。') : '没有找到匹配文献，可以换英文关键词或更短词组再试。';
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      submit.disabled = false;
+    }
+  });
+
   function render() {
     const mod = active(); panel.hidden = !supported(mod) || !document.getElementById('records-view').hidden;
     if (panel.hidden) return;
     const t = state(mod.id), run = t.run;
     const downloadHistory = mod.type === 'download-data';
-    if (!run && !saved[mod.id]?.id) { panel.hidden = true; return; }
+    panel.replaceChildren();
+    if (!downloadHistory) panel.append(openSearch);
+    if (!run && !saved[mod.id]?.id) { panel.hidden = downloadHistory; return; }
     const handedOff = !!run && saved[mod.id]?.handoffId === run.id;
     if (!t.initialized && saved[mod.id]?.id) { t.initialized = true; void watch(mod.id); }
-    panel.replaceChildren();
     const content = node('details', undefined, 'literature-legacy-history');
     content.append(node('summary', downloadHistory ? '旧版文献批次记录（只读保留）' : '已有批次记录（可查看或继续）')); panel.append(content);
     const head = node('div', undefined, 'literature-actions');

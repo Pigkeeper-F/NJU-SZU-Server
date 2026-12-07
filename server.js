@@ -75,9 +75,17 @@ function getChangelog() {
 // 同样惰性构造：命中 2026-11-18 那个 env 加载顺序的坑（顶层读 process.env 会拿到默认值）。
 const { CollabStore, ownerKeyOf } = require('./tools/collab');
 let collabStore = null;
+let collabTestCode = null;
+// 惰性读取：等 loadEnvFile() 之后再取；未配置时用随机值，失败关闭，避免默认口令。
+function getCollabTestCode() {
+  if (!collabTestCode) {
+    collabTestCode = process.env.COLLAB_TEST_CODE || require('crypto').randomBytes(18).toString('hex');
+  }
+  return collabTestCode;
+}
 function getCollab() {
   if (!collabStore) {
-    collabStore = new CollabStore(ROOT, { testCode: process.env.COLLAB_TEST_CODE || 'nailong' });
+    collabStore = new CollabStore(ROOT, { testCode: getCollabTestCode() });
   }
   return collabStore;
 }
@@ -802,10 +810,33 @@ async function handleCollab(req, res, url) {
       return sendJson(res, 200, result);
     }
 
+    if (req.method === 'POST' && route === 'magic-login') {
+      const expected = String(process.env.TEACHER_MAGIC_KEY || '').trim();
+      const magicUser = String(process.env.TEACHER_MAGIC_USER || 'teacher').trim();
+      const magicPass = String(process.env.TEACHER_MAGIC_PASSWORD || '');
+      if (!expected || expected.length < 12 || !magicPass) {
+        return sendJson(res, 404, { error: '免密入口未开启' });
+      }
+      const payload = await body(4096);
+      const got = typeof payload.magic === 'string' ? payload.magic.trim() : '';
+      const a = Buffer.from(expected, 'utf8');
+      const b = Buffer.from(got, 'utf8');
+      if (a.length !== b.length || !require('node:crypto').timingSafeEqual(a, b)) {
+        return sendJson(res, 401, { error: '专属免密链接无效或已更新' });
+      }
+      const result = await store.login({
+        code: getCollabTestCode(),
+        role: 'teacher',
+        username: magicUser,
+        password: magicPass
+      });
+      return sendJson(res, 200, result);
+    }
+
     if (req.method === 'POST' && route === 'register') {
       const payload = await body(64 * 1024);
       // 注册同样要测试码，避免随便谁都能往服务器塞账号
-      if (typeof payload.code !== 'string' || payload.code.trim() !== (process.env.COLLAB_TEST_CODE || 'nailong')) {
+      if (typeof payload.code !== 'string' || payload.code.trim() !== getCollabTestCode()) {
         return sendJson(res, 401, { error: '测试码不正确', code: 'COLLAB_BAD_CODE' });
       }
       const created = await store.register({ username: payload.username, password: payload.password, role: payload.role });
@@ -1083,6 +1114,24 @@ async function handleLiterature(req, res, url) {
   let release;
   try {
     const route = url.pathname;
+    if (req.method === 'POST' && ['/api/literature/open-search', '/api/literature/open-fulltext'].includes(route)) {
+      const token = /^Bearer (\S+)$/i.exec(req.headers.authorization || '')?.[1];
+      const session = token && await getCollab().session(token);
+      if (!session || session.guest) return sendJson(res, 401, { error: '请登录后使用开放文献。' });
+      const payload = JSON.parse(await readBody(req, 4096));
+      const source = require('./tools/europe-pmc');
+      if (route.endsWith('/open-search')) {
+        return sendJson(res, 200, { results: await source.search(payload?.query, { source: payload?.source }) });
+      }
+      const file = await source.download(payload?.id);
+      res.writeHead(200, {
+        'Content-Type': 'application/xml',
+        'Content-Disposition': 'attachment; filename="' + payload.id + '.xml"',
+        'Content-Length': file.length,
+        'X-Content-Type-Options': 'nosniff'
+      });
+      return res.end(file);
+    }
     const ruleReviewRoute = route === '/api/literature/rule-review' || route.startsWith('/api/literature/rule-review/');
     // 【远程操作检索浏览器 · 2026-11-29】browser-live 不参与"调研/导入"互斥：
     // 它只是转发鼠标和截图，正是用户在"文献调研进行中"需要用它去过验证码的时候。
@@ -1872,6 +1921,9 @@ function errorText(payload) {
     : 'AI 服务暂时不可用';
 }
 
+const teacherPublicAccounts = new Set(parseListEnv(process.env.TEACHER_PUBLIC_AI_ACCOUNTS));
+const publicAiAccess = new (require('node:async_hooks').AsyncLocalStorage)();
+
 function normalizeCredential(raw) {
   if (!raw || typeof raw !== 'object') return null;
 
@@ -1883,6 +1935,13 @@ function normalizeCredential(raw) {
   // 会让 resolveModelConfig 回落到服务端 .env 的 AI_API_KEY —— 那是管理员私人 Key，
   // 学生一点就偷偷烧掉（实测踩到：状态显示"未配置"但测试连接却成功了）。
   if (raw.useServer === true) {
+    if (teacherPublicAccounts.size && publicAiAccess.getStore() !== true) {
+      return {
+        apiKey: '',
+        status: 403,
+        unavailable: '当前账号没有教师试用模型权限。'
+      };
+    }
     const shared = publicApiConfig();
     if (!shared.ready) {
       return {
@@ -2386,7 +2445,12 @@ async function handleChat(req, res) {
     sendJson(res, 400, { error: '请选择有效的工作流模块后发送消息。' });
     return;
   }
-  const credential = normalizeCredential(payload.credential) || null;
+  const useDefault = publicAiAccess.getStore() === true
+    && !payload.credential && !payload.settings?.apiKey && !payload.settings?.baseUrl;
+  const credential = normalizeCredential(useDefault ? { useServer: true } : payload.credential);
+  if (credential?.unavailable) {
+    return sendJson(res, credential.status || 503, { error: credential.unavailable });
+  }
   const cfg = Object.assign(resolveModelConfig(payload.settings), credential || {});
   const activeConfig = configInfo(cfg, configSource(payload.settings, credential));
   if (!cfg.apiKey) {
@@ -2455,7 +2519,7 @@ async function handleAiTest(req, res) {
   }
   const testCredential = normalizeCredential(payload.credential);
   if (testCredential && testCredential.unavailable) {
-    sendJson(res, 503, { error: testCredential.unavailable });
+    sendJson(res, testCredential.status || 503, { error: testCredential.unavailable });
     return;
   }
   const cfg = Object.assign(resolveModelConfig(payload.settings), testCredential || {});
@@ -3354,6 +3418,12 @@ function runScript(lang, code, command, files, upstream) {
 }
 
 async function handleExec(req, res) {
+  // 【生产补丁 · 2026-12-04】发布安全开关：配置公共模型 Key 前必须关闭任意代码执行。
+  // 该接口只校验 confirm:true，没有登录校验；开启后本机 Node/Python 可被任意调用。
+  if (process.env.DISABLE_CODE_EXEC === '1') {
+    sendJson(res, 403, { error: '代码执行接口已关闭（发布安全策略）。' });
+    return;
+  }
   let payload;
   try {
     payload = JSON.parse(await readBody(req));
@@ -3505,7 +3575,7 @@ function serveStatic(req, res) {
 // 【X1 · 2026-10-14】require.main 守卫：直接运行时才监听端口；被测试 require 时
 // 仅复用下方导出的纯函数，不占端口、不加载监听副作用。
 if (require.main === module) {
-  const server = http.createServer((req, res) => {
+  function dispatch(req, res) {
     if (String(req.url || '').startsWith('/api/') && !checkRequestGuards(req, res)) return;
     debugWrapApi(req, res);
     if ((String(req.url || '').startsWith('/api/codex/') || String(req.url || '').startsWith('/api/literature/') || String(req.url || '').startsWith('/api/research/') || req.url === '/api/dependencies/open') &&
@@ -3560,6 +3630,21 @@ if (require.main === module) {
     if (redirectLoopback(req, res)) return;
     if (req.method === 'GET' || req.method === 'HEAD') return serveStatic(req, res);
     res.writeHead(405, { Allow: 'GET, HEAD, POST' }); res.end();
+  }
+  const server = http.createServer((req, res) => {
+    const token = /^Bearer (\S+)$/i.exec(req.headers.authorization || '')?.[1];
+    if (!token || req.method !== 'POST' || !req.url.startsWith('/api/')) {
+      return dispatch(req, res);
+    }
+    getCollab().session(token).then((session) => {
+      const registered = Boolean(session && !session.guest);
+      const allowed = registered && (
+        !teacherPublicAccounts.size
+          ? true
+          : (session.role === 'teacher' && teacherPublicAccounts.has(session.username))
+      );
+      publicAiAccess.run(allowed, () => dispatch(req, res));
+    }).catch(() => sendJson(res, 503, { error: '暂时无法验证试用权限，请稍后重试。' }));
   }).listen(PORT, HOST, () => console.log('Flow Agent server started: http://localhost:' + PORT));
   // 【浏览器预热 · 2026-11-29】检索 worker 有 60 秒硬超时，而"启动 Chrome"本身
   // 就要好几秒（冷启动更久）。原来是在 worker 里才拉起浏览器，一旦启动慢就撞超时，

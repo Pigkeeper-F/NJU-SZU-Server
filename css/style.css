@@ -1232,17 +1232,14 @@ body dialog.literature-help-dialog .literature-fields-preview-table { font-size:
 body dialog.literature-help-dialog .literature-fields-thread { max-height: 340px; }
 body dialog.literature-help-dialog .literature-fields-next { gap: 16px; padding: 16px 0; }
 /* 只在文献模块提升讨论区，其他模块沿用原字号。 */
-body.literature-reading-view #module-space :is(.msg, .msg-system, .msg-text),
-body.literature-reading-view #composer-input,
-body.literature-reading-view .composer select,
-body.literature-reading-view #btn-send { font-size: var(--literature-reader-size, 20px); line-height: 1.65; }
+body.literature-reading-view #module-space :is(.msg, .msg-system, .msg-text) { font-size: var(--literature-reader-size, 17px); line-height: 1.65; }
 body.literature-reading-view #module-space .msg-meta,
 body.literature-reading-view .composer :is(.composer-hint, .composer-mode > span) { font-size: max(16px, calc(var(--literature-reader-size, 20px) - 2px)); }
 body.literature-reading-view .composer :is(select, #btn-send) { min-height: 44px; height: auto; padding: 8px 14px; }
 body.literature-reading-view .composer :is(.composer-row, .composer-mode),
 body.literature-reading-view #module-space .msg-list { max-width: 1400px; }
 /* 文献方案与环节审核属于同一阅读区，不能回落到通用文档卡的小字号。 */
-body.literature-reading-view #module-space :is(.doc-card, .status-bar, .spec-card) { box-sizing: border-box; width: 100%; max-width: 1400px; margin: 18px auto 0; padding: 20px 22px; font-size: var(--literature-reader-size, 20px); line-height: 1.65; }
+body.literature-reading-view #module-space :is(.doc-card) { box-sizing: border-box; width: 100%; max-width: 1400px; margin: 18px auto 0; padding: 20px 22px; font-size: var(--literature-reader-size, 20px); line-height: 1.65; }
 body.literature-reading-view #module-space :is(.doc-card, .status-bar, .spec-card) :where(*) { font-size: inherit; }
 body.literature-reading-view #module-space :is(.doc-card-title, .spec-title),
 /* 文献模块空状态：未确认的提取规则卡默认收起，避免挤占首屏 */
@@ -1644,4 +1641,158 @@ body.literature-reading-view #module-space .spec-label { flex-basis: 5em; }
   color: var(--muted);
   align-self: center;
   word-break: break-word;
+}
+
+
+/* 2026-12-04 统一文献模块与其它模块的字号/排版：不再整页放大，阅读控制仅保留给结果区。 */
+body .literature-connector {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: var(--content-max);
+  margin: 0 auto 14px;
+  padding: 14px 16px;
+  font-size: 14px;
+  line-height: 1.55;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+body .literature-connector :is(p, span, li, label, summary, small, pre, code, th, td, button, input, textarea, select, option, a, .quiet-button, .primary-button, .codex-status, .codex-error, .literature-stage, .literature-stage-meta, .literature-history-row) {
+  font-size: inherit;
+  line-height: inherit;
+}
+body .literature-connector :is(h2, h3, h4) { font-size: 16px; line-height: 1.4; }
+body .literature-connector :is(button, .quiet-button, .primary-button, select) { min-height: 30px; padding: 5px 10px; }
+body .literature-connector :is(input:not([type="checkbox"]):not([type="radio"]), textarea) { min-height: 32px; padding: 6px 9px; }
+body .literature-connector :is(.literature-task-summary, .literature-guide, .literature-access-panel) { padding: 12px 14px; gap: 8px; margin: 10px 0; }
+body .literature-connector .literature-task-selector { gap: 10px; margin: 8px 0 12px; }
+body .literature-connector .literature-overview { gap: 10px; margin-bottom: 12px; }
+body .literature-connector .literature-reader-controls output { font-size: 14px; }
+
+/* 2026-12-07 开放文献检索美化 + 修复 1280x800 文献挖掘区压扁遮挡 */
+.codex-panel:has(> .literature-connector) {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 27vh;
+  overflow: auto;
+}
+.literature-panel {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 36vh;
+  overflow: auto;
+  margin: 8px 0 10px;
+  padding: 12px 14px;
+}
+#module-space {
+  min-height: 180px;
+}
+.open-lit-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.open-lit-head h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: #1f3328;
+}
+.open-lit-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.open-lit-select {
+  min-height: 34px;
+  padding: 5px 10px;
+  border: 1px solid var(--border, #d5ddd8);
+  border-radius: 8px;
+  background: #fff;
+  font-size: 13px;
+}
+.open-lit-input {
+  flex: 1 1 240px;
+  min-height: 34px;
+  padding: 6px 10px;
+  border: 1px solid var(--border, #d5ddd8);
+  border-radius: 8px;
+  background: #fff;
+  font-size: 14px;
+}
+.open-lit-status {
+  margin: 0;
+  font-size: 13px;
+  color: #4f6358;
+}
+.open-lit-list {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.open-lit-item {
+  padding: 10px 12px;
+  border: 1px solid #e1e8e4;
+  border-radius: 8px;
+  background: #fff;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.open-lit-title-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.open-lit-badge {
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: #e7f2ec;
+  color: #1f5c3e;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.open-lit-link {
+  font-size: 14px;
+  font-weight: 600;
+  color: #1a4d34;
+  text-decoration: none;
+  line-height: 1.4;
+}
+.open-lit-link:hover {
+  text-decoration: underline;
+}
+.open-lit-meta {
+  font-size: 12px;
+  color: #5c6e64;
+}
+.open-lit-abstract {
+  font-size: 12.5px;
+  color: #35463d;
+}
+.open-lit-abstract summary {
+  cursor: pointer;
+  color: #2b6347;
+  font-size: 12px;
+}
+.open-lit-abstract p {
+  margin: 6px 0 0;
+  line-height: 1.55;
+}
+.open-lit-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+.open-lit-actions a.quiet-button {
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
 }

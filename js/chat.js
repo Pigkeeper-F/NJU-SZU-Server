@@ -569,7 +569,8 @@
       : null;
     return fetch('/api/ai/chat', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: Object.assign({ 'Content-Type': 'application/json' }, root.Collab?.getState()?.token
+        ? { Authorization: 'Bearer ' + root.Collab.getState().token } : {}),
       body: JSON.stringify({
         messages: messagesFor(moduleId),
         credential: credential,

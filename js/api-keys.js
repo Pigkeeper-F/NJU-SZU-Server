@@ -404,7 +404,8 @@
     var started = Date.now();
     fetch('/api/ai/test', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: Object.assign({ 'Content-Type': 'application/json' }, root.Collab?.getState()?.token
+        ? { Authorization: 'Bearer ' + root.Collab.getState().token } : {}),
       body: JSON.stringify(body)
     }).then(function (response) {
       return response.json().catch(function () { return {}; }).then(function (data) {

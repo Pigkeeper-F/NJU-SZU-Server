@@ -2685,8 +2685,8 @@
     if (Number.isFinite(literatureReaderSize.value)) return literatureReaderSize.value;
     try {
       const value = Number(localStorage.getItem('research_literature_reader_size_v1'));
-      return value >= 18 && value <= 28 ? value : 20;
-    } catch (_) { return 20; }
+      return value >= 15 && value <= 24 ? value : 17;
+    } catch (_) { return 17; }
   }
   function literatureReaderControls() {
     const size = literatureReaderSize();
@@ -2698,9 +2698,9 @@
     [-2, 2].forEach(delta => {
       const button = node('button', delta < 0 ? 'A−' : 'A＋', 'quiet-button'); button.type = 'button';
       button.setAttribute('aria-label', delta < 0 ? '缩小文献文字' : '放大文献文字');
-      button.disabled = delta < 0 ? size <= 18 : size >= 28;
+      button.disabled = delta < 0 ? size <= 15 : size >= 24;
       button.onclick = () => {
-        const next = Math.max(18, Math.min(28, size + delta));
+        const next = Math.max(15, Math.min(24, size + delta));
         literatureReaderSize.value = next;
         try { localStorage.setItem('research_literature_reader_size_v1', String(next)); } catch (_) {}
         document.documentElement?.style?.setProperty('--literature-reader-size', next + 'px');
@@ -4544,7 +4544,7 @@
     }
     const state = Store.getState();
     const mod = state.modules.find(m => m.id === state.activeModuleId);
-    document.body?.classList?.toggle('literature-reading-view', mod?.type === 'literature-mining');
+    document.body?.classList?.remove('literature-reading-view');
     panel.hidden = !mod || !document.getElementById('records-view').hidden;
     if (panel.hidden) return;
     const t = task(mod.id);
@@ -4703,7 +4703,7 @@
     renderLiteratureWorkspace: id => { const mod = Store.getState().modules.find(item => item.id === id); render(); ModuleSpace.render(); if (mod) void hydrateLiteratureWorkspace(mod); },
     getConnection: mod => ({ backend: task(mod.id).backend, model: task(mod.id).model || (task(mod.id).backend === 'codex' ? account?.model : null) || null }),
     setInputBatch: (id, batch) => { saved[id] = { ...saved[id], inputBatch: batch }; persist(); },
-    useCodex: mod => !!mod && task(mod.id).backend === 'codex', getModel: mod => mod ? task(mod.id).model || null : null, busy: id => task(id).busy || task(id).literatureBusy || task(id).sourceAcceptanceLoading || task(id).sourceAcceptanceBusy || task(id).cleanAcceptanceLoading || task(id).cleanAcceptanceBusy || task(id).cleanRunsLoading,
+    useCodex: mod => { if (root.__yanxuRuntimeMode === 'server') return false; return !!mod && task(mod.id).backend === 'codex'; }, getModel: mod => mod ? task(mod.id).model || null : null, busy: id => task(id).busy || task(id).literatureBusy || task(id).sourceAcceptanceLoading || task(id).sourceAcceptanceBusy || task(id).cleanAcceptanceLoading || task(id).cleanAcceptanceBusy || task(id).cleanRunsLoading,
     literatureJobId: id => (saved[id] && saved[id].literatureJobId) || '' };
   function closeFiles() {
     const files = panel.querySelector('.codex-attachments[open]');
