@@ -1114,14 +1114,90 @@ async function handleLiterature(req, res, url) {
   let release;
   try {
     const route = url.pathname;
-    if (req.method === 'POST' && ['/api/literature/open-search', '/api/literature/open-fulltext'].includes(route)) {
+    if (req.method === 'POST' && ['/api/literature/open-search', '/api/literature/open-fulltext', '/api/literature/open-research-job'].includes(route)) {
       const token = /^Bearer (\S+)$/i.exec(req.headers.authorization || '')?.[1];
       const session = token && await getCollab().session(token);
       if (!session || session.guest) return sendJson(res, 401, { error: '请登录后使用开放文献。' });
-      const payload = JSON.parse(await readBody(req, 4096));
+      const payload = JSON.parse(await readBody(req, 8192));
       const source = require('./tools/europe-pmc');
       if (route.endsWith('/open-search')) {
         return sendJson(res, 200, { results: await source.search(payload?.query, { source: payload?.source }) });
+      }
+      if (route.endsWith('/open-research-job')) {
+        const queryText = String(payload?.query || payload?.topic || '').trim().slice(0, 300);
+        if (!queryText) return sendJson(res, 400, { error: '请先填写研究主题或检索词。' });
+        const rows = await source.search(queryText, { source: payload?.source || 'all' });
+        const topic = String(payload?.topic || queryText).trim().slice(0, 500);
+        const config = normalizeLiteratureConfig({
+          topic,
+          query: queryText,
+          sources: ['google-scholar'],
+          sourceQueries: {},
+          limit: 25
+        }, { executable: true });
+        const job = scholar.start(config, false, 'discover', null, {
+          basis: {
+            kind: 'open-api-search',
+            note: '线上模式通过 OpenAlex + PubMed 开放接口直连检索',
+            createdAt: new Date().toISOString()
+          }
+        });
+        const retrievedAt = new Date().toISOString();
+        const records = rows.map((row, idx) => ({
+          candidate_id: (row.source && row.source.startsWith('PubMed') ? 'PMID-' : 'OAX-') + String(idx + 1).padStart(3, '0'),
+          title: String(row.title || ''),
+          authors: String(row.authors || ''),
+          year: String(row.year || ''),
+          venue: String(row.journal || ''),
+          doi: String(row.doi || ''),
+          url: String(row.url || ''),
+          pdf_url: String(row.pdfUrl || ''),
+          snippet: String(row.abstract || ''),
+          source: String(row.source || 'OpenAlex'),
+          source_key: row.source && row.source.startsWith('PubMed') ? 'pubmed' : 'openalex'
+        }));
+        const sourceCounts = {};
+        for (const rec of records) sourceCounts[rec.source_key] = (sourceCounts[rec.source_key] || 0) + 1;
+        const sourcesMeta = Object.keys(sourceCounts).map((k) => ({
+          source_key: k,
+          label: k === 'pubmed' ? 'PubMed' : 'OpenAlex',
+          query: queryText,
+          count: sourceCounts[k],
+          status: 'ok'
+        }));
+        const candPayload = {
+          source: 'OpenAlex + PubMed',
+          query: queryText,
+          retrieved_at: retrievedAt,
+          count: records.length,
+          scope: 'OpenAlex + PubMed 开放学术接口（线上直连）',
+          sources: sourcesMeta,
+          source_counts: sourceCounts,
+          records
+        };
+        fs.mkdirSync(job.dir, { recursive: true });
+        fs.writeFileSync(path.join(job.dir, 'candidates.json'), JSON.stringify(candPayload, null, 2) + '\n', 'utf8');
+        scholar.registerFiles(job, ['candidates.json']);
+        job.status = 'completed';
+        job.stage = 'discover';
+        scholar.persist(job);
+        return sendJson(res, 200, {
+          job: { id: job.id, status: job.status, stage: job.stage },
+          count: records.length,
+          sources: sourcesMeta,
+          candidates: records.map((r) => ({
+            id: r.candidate_id,
+            title: r.title,
+            authors: r.authors,
+            year: r.year,
+            venue: r.venue,
+            doi: r.doi,
+            url: r.url,
+            snippet: r.snippet,
+            source: r.source,
+            source_key: r.source_key
+          }))
+        });
       }
       const file = await source.download(payload?.id);
       res.writeHead(200, {
@@ -2299,9 +2375,11 @@ function openResearchModel(data, { compose = codex.compose.bind(codex), callApi 
     };
   }
   const settings = data.settings || {};
-  const credential = normalizeCredential(data.credential);
-  if (credential && credential.unavailable) throw Object.assign(new Error(credential.unavailable), { status: 503 });
-  const cfg = Object.assign(resolveModelConfig(settings), credential || {});
+  const hasExplicitKey = typeof settings.apiKey === 'string' && settings.apiKey.trim() && settings.apiKey.trim() !== '[REDACTED]';
+  const useDefault = publicAiAccess.getStore() === true && !data.credential && !hasExplicitKey;
+  const credential = normalizeCredential(useDefault ? { useServer: true } : data.credential);
+  if (credential && credential.unavailable) throw Object.assign(new Error(credential.unavailable), { status: credential.status || 503 });
+  const cfg = Object.assign(resolveModelConfig(useDefault ? {} : settings), credential || {});
   if (!cfg.apiKey) {
     throw Object.assign(new Error(REQUIRE_USER_KEY
       ? '尚未配置 API Key：点击左侧「添加 API」填入你自己的 Key（本站不提供共享 Key）。'
@@ -2445,13 +2523,14 @@ async function handleChat(req, res) {
     sendJson(res, 400, { error: '请选择有效的工作流模块后发送消息。' });
     return;
   }
+  const hasExplicitChatKey = typeof payload.settings?.apiKey === 'string' && payload.settings.apiKey.trim() && payload.settings.apiKey.trim() !== '[REDACTED]';
   const useDefault = publicAiAccess.getStore() === true
-    && !payload.credential && !payload.settings?.apiKey && !payload.settings?.baseUrl;
+    && !payload.credential && !hasExplicitChatKey;
   const credential = normalizeCredential(useDefault ? { useServer: true } : payload.credential);
   if (credential?.unavailable) {
     return sendJson(res, credential.status || 503, { error: credential.unavailable });
   }
-  const cfg = Object.assign(resolveModelConfig(payload.settings), credential || {});
+  const cfg = Object.assign(resolveModelConfig(useDefault ? {} : payload.settings), credential || {});
   const activeConfig = configInfo(cfg, configSource(payload.settings, credential));
   if (!cfg.apiKey) {
     sendJson(res, 503, { error: '尚未配置 API Key：请点击左侧「添加 API」填入你自己的 Key（本站不提供共享 Key）。' });
@@ -2916,7 +2995,15 @@ async function handleCompose(req, res) {
     sendJson(res, 400, { error: "template 必须是 'standard'、'align' 或 'mining'。" });
     return;
   }
-  const cfg = Object.assign(resolveModelConfig(payload.settings), normalizeCredential(payload.credential) || {});
+  const hasExplicitKey = typeof payload.settings?.apiKey === 'string' && payload.settings.apiKey.trim() && payload.settings.apiKey.trim() !== '[REDACTED]';
+  const useDefault = publicAiAccess.getStore() === true && payload.backend !== 'codex'
+    && !payload.credential && !hasExplicitKey;
+  const composeCred = normalizeCredential(useDefault ? { useServer: true } : payload.credential);
+  if (composeCred && composeCred.unavailable) {
+    sendJson(res, composeCred.status || 503, { error: composeCred.unavailable });
+    return;
+  }
+  const cfg = Object.assign(resolveModelConfig(useDefault ? {} : payload.settings), composeCred || {});
   if (!cfg.apiKey && payload.backend !== 'codex') {
     sendJson(res, 503, {
       error: '还没有配置模型。点左下角齿轮填写接口地址与 API Key，或把 .env.example 复制为 .env 配置服务端。'

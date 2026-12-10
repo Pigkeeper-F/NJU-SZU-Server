@@ -611,6 +611,15 @@
   // 科研流程首屏应该是"输入主题"，不是七个登录按钮。
   function literatureAccessPanel(t) {
     const box = node('div', undefined, 'literature-access-panel');
+    if (root.__yanxuRuntimeMode === 'server') {
+      const head = node('div', undefined, 'literature-access-head');
+      head.append(
+        node('span', '线上文献说明', 'literature-access-title'),
+        node('span', '线上版请直接使用下方「开放文献检索（OpenAlex + PubMed）」；知网/万方等五库机构登录需在本地端完成。', 'literature-access-summary')
+      );
+      box.append(head);
+      return box;
+    }
     const head = node('div', undefined, 'literature-access-head');
     head.append(node('span', '账号与权限', 'literature-access-title'));
     const summary = node('span', literatureAccessSummary(t), 'literature-access-summary');
@@ -4607,14 +4616,21 @@
       if (typeof requestAnimationFrame === 'function') requestAnimationFrame(restoreStageLog);
       return;
     }
-    if (t.backend === 'api' && mod.type !== 'download-data') { panel.append(node('p', 'API 模式提供文字指导；文件上传与实际执行需切换本机 Codex。')); return; }
-    if (mod.type !== 'download-data' && account?.error) panel.append(node('p', account.error + '；请打开左下角设置检查连接。', 'codex-error'));
-    else if (mod.type !== 'download-data' && account && !account.loggedIn) panel.append(node('p', '请打开左下角设置，登录本机 Codex。', 'codex-error'));
-    if (!['download-data', 'clean-data', 'calculation', 'result-audit', 'plotting'].includes(mod.type)) {
-      panel.append(node('p', '本模块可用 Codex 对话梳理方案与规则；当前不执行下载、计算或文件处理。'));
-      if (t.busy) panel.append(node('p', 'Codex 正在回复…', 'codex-status'));
-      if (t.error) panel.append(node('p', t.error, 'codex-error'));
-      return;
+    if (root.__yanxuRuntimeMode === 'server') {
+      if (mod.type !== 'download-data') {
+        panel.append(node('p', '当前为线上网页版：可直接对话、AI 起草文档/方案、检索开放文献与提交审核；本地代码执行与五库抓取请使用本地端。', 'codex-status'));
+      }
+      if (!['download-data', 'clean-data', 'calculation', 'result-audit', 'plotting'].includes(mod.type)) return;
+    } else {
+      if (t.backend === 'api' && mod.type !== 'download-data') { panel.append(node('p', 'API 模式提供文字指导；文件上传与实际执行需切换本机 Codex。')); return; }
+      if (mod.type !== 'download-data' && account?.error) panel.append(node('p', account.error + '；请打开左下角设置检查连接。', 'codex-error'));
+      else if (mod.type !== 'download-data' && account && !account.loggedIn) panel.append(node('p', '请打开左下角设置，登录本机 Codex。', 'codex-error'));
+      if (!['download-data', 'clean-data', 'calculation', 'result-audit', 'plotting'].includes(mod.type)) {
+        panel.append(node('p', '本模块可用 Codex 对话梳理方案与规则；当前不执行下载、计算或文件处理。'));
+        if (t.busy) panel.append(node('p', 'Codex 正在回复…', 'codex-status'));
+        if (t.error) panel.append(node('p', t.error, 'codex-error'));
+        return;
+      }
     }
     const files = node('details', undefined, 'codex-attachments');
     files.open = t.filesOpen;

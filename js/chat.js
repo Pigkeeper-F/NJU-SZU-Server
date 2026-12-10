@@ -810,6 +810,10 @@
       runtimeMode = mode;
       // 同步到全局：codex.js / research-model.js 用它决定是否隐藏"本机 Codex"相关 UI
       try { root.__yanxuRuntimeMode = mode; } catch (e) { /* 忽略 */ }
+      try {
+        var depsBtn = document.getElementById('edit-dependencies-button');
+        if (depsBtn) depsBtn.hidden = (mode === 'server');
+      } catch (e) { /* 忽略 */ }
       var waiters = runtimeModeWaiters.slice();
       runtimeModeWaiters.length = 0;
       for (var i = 0; i < waiters.length; i++) {
@@ -971,6 +975,15 @@
   /** 探测一次真实登录状态；不支持就标记 unsupported，界面据此退回本地标记。 */
   function probeAccessStatus(done) {
     var cb = (typeof done === 'function') ? done : function () {};
+    if (runtimeMode === 'server' || root.__yanxuRuntimeMode === 'server') {
+      accessProbe.state = 'done';
+      accessProbe.at = Date.now();
+      accessProbe.results = null;
+      accessProbe.unsupported = true;
+      accessProbe.reason = '线上模式无需本机数据库登录';
+      cb(accessProbe);
+      return;
+    }
     if (accessProbe.state === 'done') { cb(accessProbe); return; }
     if (accessProbe.state === 'loading') { cb(accessProbe); return; }
     accessProbe.state = 'loading';
@@ -1606,32 +1619,27 @@
     if (state.model) box.appendChild(el('div', 'research-model', '当前模型：' + state.model));
 
     var actions = el('div', 'research-actions');
-    var runBtn = el('button', 'status-btn status-btn-primary', state.busy ? '调研中…' : '检索');
+    var runBtnLabel = state.busy
+      ? '调研中…'
+      : (runtimeMode === 'server' ? '开放库检索（OpenAlex + PubMed）' : '检索');
+    var runBtn = el('button', 'status-btn status-btn-primary', runBtnLabel);
     runBtn.type = 'button';
-    // 【修复 · 2026-11-26】来源清单没拿到时禁用检索：否则点了只会拿默认的
-    // Google Scholar 去查，用户以为平台不支持其他库（实测的误解就是这样来的）。
-    runBtn.disabled = state.busy === true || pendingNote;
-    if (pendingNote) runBtn.title = '来源清单还没读取到，暂时不能检索';
-    // 【服务器也检索 · 2026-11-29 主人改口】服务器上也要能检索（老师不会在本机起服务）。
-    // 需要过验证码时，用「打开待处理页面」的远程面板在网页里操作。
-    // Google Scholar 在境内机房不可达，会被可达性探测跳过——那是网络事实，不是开关。
+    runBtn.disabled = state.busy === true || (runtimeMode !== 'server' && pendingNote);
+    if (runtimeMode !== 'server' && pendingNote) runBtn.title = '来源清单还没读取到，暂时不能检索';
     if (runtimeMode === 'server') {
-      runBtn.title = '在服务器上检索；遇到验证码/登录时会提示你用远程面板处理';
+      runBtn.title = '在线上通过 OpenAlex + PubMed 开放接口直接检索文献并进入初筛与要点抽取';
     }
     runBtn.addEventListener('click', function () {
       state.topic = topicInput.value.trim();
       state.query = queryInput.value.trim();
-      runResearch(mod);
+      if (runtimeMode === 'server') {
+        runServerOpenResearch(mod);
+      } else {
+        runResearch(mod);
+      }
       render();
     });
-    // 【抓取归本机 · 2026-11-29 主人最终要求】服务器上不跑浏览器抓取：
-    // 那台机器 headless、过不了验证码、也够不着 Google Scholar，怎么修都是跟环境较劲。
-    // 改成：本机抓取（Chrome 直接弹出来）→ 导出清单 → 服务器导入 → 交给老师。
-    if (runtimeMode === 'server') runBtn.disabled = true;
     actions.appendChild(runBtn);
-    // 【一键同步 · 2026-11-30 主人要求】学生在本机抓完，点一下就把结果传到 18700，
-    // 不用在"导出 CSV → 服务器导入"之间来回折腾。
-    // 只在**本机**显示：服务器上没有本地作业可传，那是接收方。
     if (runtimeMode !== 'server') {
       var syncBtn = el('button', 'quiet-button research-sync-btn', '同步到服务器');
       syncBtn.type = 'button';
@@ -1643,9 +1651,8 @@
     }
     if (runtimeMode === 'server') {
       actions.appendChild(el('span', 'research-runtime-note',
-        '文献抓取在你自己的电脑上跑（那边会直接弹出 Chrome，登录/验证都正常）：'
-        + '本机打开 http://localhost:8123/ 检索，检索完点「同步到服务器」，'
-        + '结果就会出现在这里（老师也能看到）。服务器只负责保存和展示。'));
+        '线上模式可直接用 OpenAlex + PubMed 检索全球文献并继续初筛、抽要点和凝练问题；'
+        + '如需知网/万方/WoS/Scopus 抓取，可在本机跑完后点「同步到服务器」或直接用下方「导入清单」。'));
     }
     // 【待处理来源 · 2026-11-28】有来源要求人工登录/过验证码时，直接给一个按钮打开
     // 那个页面。原来只写一句「可到文献挖掘面板继续」，但用户就在九步面板里，
@@ -1876,6 +1883,7 @@
     var expandBtn = el('button', 'quiet-button', state.expandBusy ? '扩展中…' : '扩展候选池');
     expandBtn.type = 'button';
     expandBtn.disabled = state.expandBusy === true || !state.jobId;
+    if (!state.jobId) expandBtn.title = '请先完成一次检索或导入清单后再扩展候选池';
     expandBtn.addEventListener('click', function () {
       state.expandSeed = expandInput.value.trim();
       expandLiterature(mod);
@@ -1949,10 +1957,19 @@
     return box;
   }
 
+  function collabAuthHeaders(base) {
+    var headers = Object.assign({}, base || {});
+    try {
+      var tok = root.Collab && typeof root.Collab.getState === 'function' ? root.Collab.getState().token : '';
+      if (tok) headers.Authorization = 'Bearer ' + tok;
+    } catch (e) { /* 忽略 */ }
+    return headers;
+  }
+
   function researchPost(url, body, signal) {
     return fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Workbench': '1' },
+      headers: collabAuthHeaders({ 'Content-Type': 'application/json', 'X-Workbench': '1' }),
       body: JSON.stringify(body),
       signal: signal
     }).then(function (response) {
@@ -1979,7 +1996,7 @@
   }
 
   function researchGet(url) {
-    return fetch(url, { headers: { 'X-Workbench': '1' } }).then(function (response) {
+    return fetch(url, { headers: collabAuthHeaders({ 'X-Workbench': '1' }) }).then(function (response) {
       return response.json().catch(function () { return {}; }).then(function (data) {
         if (!response.ok) throw new Error((data && data.error) || ('服务返回 HTTP ' + response.status));
         return data;
@@ -2109,6 +2126,63 @@
         + ' 已登录/已验证，只重读那一页，不再重新验证）…';
       render();
       askReviewThenStart(mod, state, searchConfig, true);
+    });
+  }
+
+  /** 线上模式直接走 OpenAlex + PubMed 开放接口检索，产出标准候选作业并进入初筛与要点抽取。 */
+  function runServerOpenResearch(mod) {
+    var state = uiOf(mod.id).research;
+    if (!state || state.busy) return;
+    var queryText = (state.query || state.topic || '').trim();
+    if (!queryText) {
+      state.message = '请先输入研究想法或检索词，再点击检索';
+      render();
+      return;
+    }
+    state.busy = true;
+    state.phase = '正在通过 OpenAlex + PubMed 开放接口检索';
+    state.startedAt = Date.now();
+    state.message = '正在检索 OpenAlex + PubMed…';
+    state.result = null;
+    state.candidates = null;
+    state.keep = null;
+    state.sourceResults = null;
+    state.pendingLogin = null;
+    state.abort = new AbortController();
+    render();
+    startResearchTimer(mod);
+
+    researchPost('/api/literature/open-research-job', {
+      topic: state.topic || queryText,
+      query: queryText,
+      source: 'all'
+    }, state.abort.signal).then(function (data) {
+      stopResearchTimer();
+      state.busy = false;
+      state.phase = '';
+      state.startedAt = 0;
+      var jobId = data && data.job && data.job.id ? data.job.id : '';
+      var list = Array.isArray(data && data.candidates) ? data.candidates : [];
+      state.jobId = jobId;
+      state.candidates = list;
+      state.keep = list.map(function (c) { return c.id; });
+      state.sourceResults = Array.isArray(data && data.sources) ? data.sources : [];
+      var Store = getStore();
+      if (jobId && Store && Store.setModuleParamSilent) Store.setModuleParamSilent(mod.id, 'researchJobId', jobId);
+      state.message = list.length
+        ? ('已检索到 ' + list.length + ' 篇开放文献（OpenAlex + PubMed），请勾选初筛后点击「确认初筛并生成要点」')
+        : '没有找到匹配文献，请换更简短的英文关键词再试';
+      msgListState.moduleId = null;
+      render();
+    }).catch(function (error) {
+      stopResearchTimer();
+      state.busy = false;
+      state.phase = '';
+      state.startedAt = 0;
+      state.message = (error && error.name === 'AbortError')
+        ? '已取消检索'
+        : '开放库检索失败：' + ((error && error.message) || '网络异常');
+      render();
     });
   }
 
@@ -3215,7 +3289,7 @@
   function postCompose(mode, mod, template, extra) {
     return fetch('/api/ai/compose', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: collabAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(composeBody(mode, mod, template, extra))
     }).then(function (response) {
       return response.json().catch(function () { return {}; }).then(function (data) {
@@ -3631,7 +3705,7 @@
     // diagnose 的成功响应是 {level, reason}（降级 {text}），与 postCompose 期望的 {text} 契约不同，单独处理
     fetch('/api/ai/compose', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: collabAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(composeBody('diagnose', mod, null, extra))
     }).then(function (response) {
       return response.json().catch(function () { return {}; }).then(function (data) {
@@ -4469,6 +4543,10 @@
     var apply = function (mode) {
       runtimeMode = mode;
       try { root.__yanxuRuntimeMode = mode; } catch (e) { /* 忽略 */ }
+      try {
+        var depsBtn = document.getElementById('edit-dependencies-button');
+        if (depsBtn) depsBtn.hidden = (mode === 'server');
+      } catch (e) { /* 忽略 */ }
       if (typeof root.dispatchEvent === 'function' && typeof root.CustomEvent === 'function') {
         try { root.dispatchEvent(new root.CustomEvent('yanxu:runtime-mode', { detail: { mode: mode } })); } catch (e) { /* 忽略 */ }
       }

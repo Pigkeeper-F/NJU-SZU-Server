@@ -31,11 +31,11 @@ function proxyFor(protocol) {
   const address = systemProxy.includes('=') ? systemProxy.split(';').find(part => part.startsWith(protocol.slice(0, -1) + '='))?.split('=')[1] : systemProxy;
   return address ? new URL(address.includes('://') ? address : 'http://' + address) : null;
 }
-function proxyAgent(target, proxy, signal) {
+function proxyAgent(target, proxy, signal, selectedAddress) {
   if (proxy.protocol !== 'http:' || proxy.username || proxy.password) throw new Error('下载代理目前支持无认证的 HTTP 代理，请检查网络配置');
   const agent = new (target.protocol === 'https:' ? https.Agent : http.Agent)();
   agent.createConnection = (_settings, done) => {
-    const ip = target.resolvedAddresses[0].address;
+    const ip = (selectedAddress || target.resolvedAddresses[0]).address;
     const authority = (net.isIP(ip) === 6 ? '[' + ip + ']' : ip) + ':' + (target.port || (target.protocol === 'https:' ? 443 : 80));
     // CONNECT to the validated IP, rather than letting the proxy resolve the source again.
     const connect = http.request({ hostname: proxy.hostname, port: proxy.port || 80, method: 'CONNECT', path: authority, signal, headers: { Host: authority } });
@@ -82,23 +82,22 @@ async function validateSource(raw, lookup = dns.lookup) {
   if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) throw new Error('不能下载本机或私网地址');
   const addresses = net.isIP(host) ? [{ address: host }] : await lookup(host, { all: true });
   if (!addresses.length || addresses.some(item => privateAddress(item.address))) throw new Error('不能下载本机或私网地址');
-  url.resolvedAddresses = addresses.map(item => ({ address: item.address, family: net.isIP(item.address) }));
+  url.resolvedAddresses = addresses
+    .map(item => ({ address: item.address, family: net.isIP(item.address) }))
+    .sort((a, b) => a.family - b.family);
   return url;
 }
-async function publicFetch(raw, options, lookup) {
-  const target = await validateSource(raw, lookup);
-  const proxy = proxyFor(target.protocol);
+function singlePublicRequest(target, options, proxy, chosen) {
   return new Promise((resolve, reject) => {
     const client = target.protocol === 'https:' ? https : http;
     const request = client.request(target, {
       method: options.method || 'GET', headers: { 'User-Agent': 'Mozilla/5.0 ResearchWorkbench/1.0', Accept: '*/*', ...(options.headers || {}) },
       signal: options.signal,
-      ...(proxy ? { agent: proxyAgent(target, proxy, options.signal) } : {}),
-      // Pin the validated DNS answer, including when Node requests all addresses.
+      ...(proxy ? { agent: proxyAgent(target, proxy, options.signal, chosen) } : {}),
+      // Pin the validated DNS answer for this attempt (IPv4-first, then fallback).
       lookup: (_host, settings, done) => {
-        if (settings.all) return done(null, target.resolvedAddresses);
-        const address = target.resolvedAddresses.find(item => !settings.family || item.family === settings.family) || target.resolvedAddresses[0];
-        done(null, address.address, address.family);
+        if (settings.all) return done(null, [chosen]);
+        done(null, chosen.address, chosen.family);
       }
     }, response => {
       response.cancel = async () => { response.destroy(); };
@@ -108,6 +107,28 @@ async function publicFetch(raw, options, lookup) {
     request.once('error', reject);
     request.end();
   });
+}
+async function publicFetch(raw, options, lookup) {
+  const target = await validateSource(raw, lookup);
+  const proxy = proxyFor(target.protocol);
+  // 优先 IPv4，若遇到连接重置/超时则自动尝试另一条地址族（IPv4 <-> IPv6）
+  const candidates = [];
+  const ipv4 = target.resolvedAddresses.find(item => item.family === 4);
+  const ipv6 = target.resolvedAddresses.find(item => item.family === 6);
+  if (ipv4) candidates.push(ipv4);
+  if (ipv6) candidates.push(ipv6);
+  if (!candidates.length) candidates.push(target.resolvedAddresses[0]);
+  const retryable = new Set(['ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'EAI_AGAIN']);
+  let lastError;
+  for (let i = 0; i < candidates.length; i += 1) {
+    try {
+      return await singlePublicRequest(target, options, proxy, candidates[i]);
+    } catch (error) {
+      lastError = error;
+      if (options.signal?.aborted || i + 1 >= candidates.length || !retryable.has(error?.code)) throw error;
+    }
+  }
+  throw lastError;
 }
 async function fetchSource(source, options = {}) {
   const lookup = options.lookup || dns.lookup;
